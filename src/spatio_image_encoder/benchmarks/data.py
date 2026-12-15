@@ -29,6 +29,11 @@ class BenchmarkData:
         horizons: Steps ahead of t to predict.
         split: The chronological split.
         target_mean, target_std: Training statistics of the target.
+        frames: The image model's encoded frames, (time, channels, H, W), or
+            None. Shared with ``PreparedData``, not copied.
+        static: Static channels, (n_static, H, W), or None.
+        frame_offsets: Rows of each sample's frames relative to t, oldest
+            first (``spec.frame_indices(0)``).
     """
 
     x: np.ndarray
@@ -39,6 +44,9 @@ class BenchmarkData:
     split: ChronologicalSplit
     target_mean: np.ndarray
     target_std: np.ndarray
+    frames: np.ndarray | None = None
+    static: np.ndarray | None = None
+    frame_offsets: np.ndarray | None = None
 
     @property
     def n_exog(self) -> int:
@@ -106,6 +114,9 @@ def make_benchmark_data(prepared: PreparedData, lookback: int | None = None) -> 
         split=prepared.split,
         target_mean=np.asarray(prepared.target_mean),
         target_std=np.asarray(prepared.target_std),
+        frames=prepared.frames,
+        static=prepared.static,
+        frame_offsets=np.asarray(spec.frame_indices(0), dtype=np.int64),
     )
     for part in PARTS:
         if ends[part].size and not np.isfinite(data.y[data.history_index(part)]).all():

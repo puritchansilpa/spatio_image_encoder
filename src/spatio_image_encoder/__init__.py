@@ -5,7 +5,14 @@ from .derivatives import causal_forward_fill, causal_savgol
 from .encoder import SpatialTimeSeriesEncoder
 from .layout import Layout, fit_layout
 from .layout_quality import LayoutQuality, LayoutTuning, layout_quality, tune_layout
-from .pipeline import PreparedData, TargetLeakageError, check_target_not_in_exog, prepare_data
+from .pipeline import (
+    PreparedData,
+    TargetLeakageError,
+    check_target_not_in_exog,
+    prepare_data,
+    reencode,
+    shuffled_layout,
+)
 from .render import Raster, build_raster
 from .synthetic import MovingFrontSeries, SyntheticSeries, make_clustered_exogenous, make_moving_front, power_curve
 from .utils import seed_everything
@@ -38,7 +45,9 @@ __all__ = [
     "make_moving_front",
     "power_curve",
     "prepare_data",
+    "reencode",
     "seed_everything",
+    "shuffled_layout",
     "tune_layout",
     "window_ends",
 ]

@@ -48,15 +48,41 @@ class TrainHistory:
 
 
 class _Batcher:
-    """Gathers (x, y_hist, target) batches by index from tensors kept on the device."""
+    """Gathers batches by index from tensors kept on the device.
 
-    def __init__(self, data: BenchmarkData, device: torch.device) -> None:
-        self.x = torch.as_tensor(data.x, dtype=torch.float32, device=device)
+    Each batch is ``(inputs, target)`` where ``inputs`` follows ``names``:
+    ``x`` (B, lookback, n_exog), ``y_hist`` (B, lookback, n_targets) and
+    ``frames`` (B, seq_len, channels, H, W). Only the requested inputs are
+    moved to the device.
+    """
+
+    def __init__(self, data: BenchmarkData, device: torch.device, names: tuple[str, ...] = ("x", "y_hist")) -> None:
+        self.names = names
         self.y = torch.as_tensor(data.y, dtype=torch.float32, device=device)
+        self.x = torch.as_tensor(data.x, dtype=torch.float32, device=device) if "x" in names else None
+        if "frames" in names:
+            if data.frames is None:
+                raise ValueError("this model needs frames; build the data with make_benchmark_data(prepared)")
+            self.frames = torch.as_tensor(data.frames, dtype=torch.float32, device=device)
+            self.frame_offsets = torch.as_tensor(data.frame_offsets, device=device)
         self.data = data
         self.device = device
         self.offsets = torch.arange(data.lookback, device=device) - data.lookback + 1
         self.horizons = torch.as_tensor(data.horizons, device=device)
+
+    def _inputs(self, t: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        hist = t[:, None] + self.offsets[None, :]
+        out = []
+        for name in self.names:
+            if name == "x":
+                out.append(self.x[hist])
+            elif name == "y_hist":
+                out.append(self.y[hist])
+            elif name == "frames":
+                out.append(self.frames[t[:, None] + self.frame_offsets[None, :]])
+            else:
+                raise ValueError(f"unknown model input {name!r}")
+        return tuple(out)
 
     def batches(self, part: str, batch_size: int, shuffle: bool, generator: torch.Generator | None = None):
         ends = torch.as_tensor(self.data.ends[part], device=self.device)
@@ -67,9 +93,7 @@ class _Batcher:
         )
         for start in range(0, len(ends), batch_size):
             t = ends[order[start : start + batch_size]]
-            hist = t[:, None] + self.offsets[None, :]
-            targ = t[:, None] + self.horizons[None, :]
-            yield self.x[hist], self.y[hist], self.y[targ]
+            yield self._inputs(t), self.y[t[:, None] + self.horizons[None, :]]
 
 
 class TorchForecaster(Forecaster):
@@ -77,7 +101,9 @@ class TorchForecaster(Forecaster):
 
     Args:
         model_cls: A module class with ``from_data(data, **model_kwargs)`` and
-            ``forward(x, y_hist) -> (B, n_horizons, n_targets)``.
+            ``forward(*inputs) -> (B, n_horizons, n_targets)``, where the
+            class attribute ``inputs`` names the inputs (default
+            ``("x", "y_hist")``; image models use ``("frames", "y_hist")``).
         train: Shared optimisation settings.
         seed: Seeds initialisation and batch order.
         **model_kwargs: Architecture hyperparameters.
@@ -89,6 +115,7 @@ class TorchForecaster(Forecaster):
         self.train_config = train or TrainConfig()
         self.model_kwargs = model_kwargs
         self.uses_exog = getattr(model_cls, "uses_exog", True)
+        self.inputs = tuple(getattr(model_cls, "inputs", ("x", "y_hist")))
         self.model_: nn.Module | None = None
         self.history_: TrainHistory | None = None
 
@@ -105,7 +132,7 @@ class TorchForecaster(Forecaster):
         model = self.model_cls.from_data(data, **self.model_kwargs).to(device)
         optimiser = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         loss_fn = nn.MSELoss()
-        batcher = _Batcher(data, device)
+        batcher = _Batcher(data, device, self.inputs)
         generator = torch.Generator().manual_seed(self.seed)
         history = TrainHistory()
         best_state, best_val, stale = None, np.inf, 0
@@ -114,11 +141,11 @@ class TorchForecaster(Forecaster):
         for epoch in range(cfg.epochs):
             model.train()
             losses = []
-            for i, (x, y_hist, target) in enumerate(batcher.batches("train", cfg.batch_size, True, generator)):
+            for i, (inputs, target) in enumerate(batcher.batches("train", cfg.batch_size, True, generator)):
                 if cfg.max_train_batches is not None and i >= cfg.max_train_batches:
                     break
                 optimiser.zero_grad()
-                loss = loss_fn(model(x, y_hist), target)
+                loss = loss_fn(model(*inputs), target)
                 loss.backward()
                 if cfg.grad_clip is not None:
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -146,14 +173,14 @@ class TorchForecaster(Forecaster):
         if self.model_ is None:
             raise RuntimeError("call fit() first")
         device = next(self.model_.parameters()).device
-        return self._predict(self.model_, _Batcher(data, device), part)
+        return self._predict(self.model_, _Batcher(data, device, self.inputs), part)
 
     def _predict(self, model: nn.Module, batcher: _Batcher, part: str) -> np.ndarray:
         model.eval()
         outs = []
         with torch.no_grad():
-            for x, y_hist, _ in batcher.batches(part, max(self.train_config.batch_size, 256), False):
-                outs.append(model(x, y_hist).cpu().numpy())
+            for inputs, _ in batcher.batches(part, self.train_config.batch_size, False):
+                outs.append(model(*inputs).cpu().numpy())
         if not outs:
             return np.zeros((0, batcher.data.n_horizons, batcher.data.n_targets))
         return np.concatenate(outs).astype(np.float64)

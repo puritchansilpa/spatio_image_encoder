@@ -33,7 +33,7 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     render.py               variables -> pixels as a sparse linear map (point, disk, Gaussian splat)
     encoder.py              SpatialTimeSeriesEncoder: fit on train rows, transform to frames
     windows.py              chronological split, forecasting windows (frames, target history, targets)
-    pipeline.py             prepare_data: split, leakage check, fit on train, encode, window
+    pipeline.py             prepare_data: split, leakage check, fit on train, encode, window; shuffled_layout control
     synthetic.py            synthetic data with known structure: clusters, moving front (P0 go/no-go)
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
@@ -42,8 +42,16 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
         classical.py        seasonal naive, ridge and LightGBM on lag features
         nn/                 TimeXer, iTransformer, PatchTST, MTGNN (PyTorch) + shared training loop
         runner.py           default_baselines, run_benchmark over seeds, results table
+    models/                 the image backbones (PyTorch), trained with the baselines' loop
+        common.py           shared forecast head (positions kept), static channels, DropPath
+        convlstm.py         ConvLSTM (cell ported from OpenSTL)
+        simvp.py            SimVP v2 with gSTA or TAU translator (blocks ported from OpenSTL)
+        predformer.py       PredFormer TSST (reimplemented from the paper)
+        __init__.py         default_image_models, run_layout_control
 tests/                      pytest suite (causality, train-only fitting, layout, windows, leakage)
-notebooks/                  the two benchmark notebooks (not yet ported; results invalid, see below)
+notebooks/kaggle_baselines.ipynb      baselines on a Kaggle GPU
+notebooks/kaggle_image_models.ipynb   the three backbones + shuffled-layout control on a Kaggle GPU
+notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
 
@@ -100,7 +108,15 @@ The three differ in how much they rely on neighbouring pixels, which is what the
 2. **SimVP with gSTA / TAU** (Gao et al., 2022; Tan et al., 2023): recurrent-free, large-kernel gated attention, so distant variables can interact. Implemented in [OpenSTL](https://github.com/chengtan9907/OpenSTL) alongside ConvLSTM.
 3. **PredFormer** (Tang et al., 2024): pure transformer, global attention; position enters only through its encoding (add a 2D relative-position bias). New.
 
-Each uses its encoder (or translator) output with a pooled regression head, plus the target-history branch. Skipped: PredRNN (built for long video, costly to tune), Earthformer, ViViT and VideoMamba (data-hungry), VMRNN (less mature).
+All three are in `spatio_image_encoder.models` and end in the same `ForecastHead`: a 1x1 convolution to a few channels, then **flatten, not pool** (pooling would throw away which pixel, i.e. which variable, a feature came from), concatenated with an embedding of the target history, plus a linear autoregressive skip from the history. Static channels (mask, coordinates) are appended to every frame. Implementation notes:
+
+| Model | Input to the head | Defaults | Source |
+|---|---|---|---|
+| `ConvLSTMForecaster` | last hidden state of the top layer | 3 layers x 64, 5x5 kernels, 2x2 patches (pixel unshuffle) | cell ported from OpenSTL (Apache-2.0) |
+| `SimVPForecaster` | translator output at the last step | `model_type="gsta"` (or `"tau"`), hid_S 32, hid_T 128, 2 encoder / 4 translator blocks, mlp ratio 4 | blocks ported from OpenSTL (Apache-2.0) |
+| `PredFormerForecaster` | last frame's patch tokens | TSST, 4x4 patches, dim 128, 2 layers, SwiGLU gated transformers, sinusoidal position | reimplemented from the paper (the authors' repo has no licence) |
+
+At 32x32 with 200 variables these are 2.4-3.6M parameters, about 1M of it in the head's flatten layer; shrink `head_channels` or `d_hidden` to match the baselines' size. SimVP's decoder is not needed for forecasting a scalar and is left out, as are ConvLSTM's frame output and PredFormer's patch decoder. Skipped: PredRNN (built for long video, costly to tune), Earthformer, ViViT and VideoMamba (data-hungry), VMRNN (less mature).
 
 **Rules:** match parameter counts and tuning budget across your models and baselines; report mean and std over at least 5 seeds; keep the same backbone for every layout ablation. The main evidence is that the layout benefit appears on two or three very different backbones.
 
@@ -278,6 +294,20 @@ rows += [dict(model="image", seed=0, uses_exog=True, **r) for r in evaluate(imag
 
 `image_pred` is your image model's scaled predictions on `prepared.windows["test"]`, shape (windows, horizons, targets), in window order.
 
-For PyTorch (`pip install -e ".[torch]"`): `from spatio_image_encoder.torch_data import TorchFrameWindows`, then wrap a part with `TorchFrameWindows(prepared.windows["train"])`.
+The image backbones, trained with the same loop and settings as the neural baselines, plus the shuffled-layout control:
+
+```python
+from spatio_image_encoder.benchmarks.nn import TrainConfig
+from spatio_image_encoder.models import default_image_models, run_layout_control
+
+models = default_image_models(TrainConfig(epochs=100, patience=10), include_tau=False)
+rows = run_layout_control(models, prepared, data_x, seeds=range(5))  # similarity and shuffled layouts; "+shuffled" rows are the control
+# or, similarity layout only: rows = run_benchmark(models, data, seeds=range(5))
+print(results_table(rows, part="test", scale="scaled", horizon=6))
+```
+
+`data_x` is the raw exogenous matrix that `prepared` was built from (`run_layout_control` re-encodes it with a shuffled layout and keeps every window). On Kaggle use `notebooks/kaggle_image_models.ipynb`.
+
+For your own PyTorch loop (`pip install -e ".[torch]"`): `from spatio_image_encoder.torch_data import TorchFrameWindows`, then wrap a part with `TorchFrameWindows(prepared.windows["train"])`.
 
 The benchmark notebooks ran on Kaggle with a GPU and `pip install pyDeepInsight grad-cam torchcam pacmap`; they predate the package and are kept until ported.

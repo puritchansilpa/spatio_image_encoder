@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -108,6 +108,24 @@ def prepare_data(
         spec=spec,
         windows=windows,
     )
+
+
+def reencode(prepared: PreparedData, encoder: SpatialTimeSeriesEncoder, x_exog: np.ndarray) -> PreparedData:
+    """The same data and windows, with frames from another fitted encoder.
+
+    For layout controls: the split, target scaling, anchors and exogenous
+    values stay identical, only the frames change.
+    """
+    frames = encoder.transform(np.asarray(x_exog, dtype=np.float64))
+    if frames.shape[0] != prepared.frames.shape[0]:
+        raise ValueError("x_exog must be the series prepared was built from")
+    windows = {part: FrameWindows(frames, prepared.y_scaled, w.ends, prepared.spec) for part, w in prepared.windows.items()}
+    return replace(prepared, encoder=encoder, frames=frames, static=encoder.static_channels(), windows=windows)
+
+
+def shuffled_layout(prepared: PreparedData, x_exog: np.ndarray, seed: int = 1) -> PreparedData:
+    """``prepared`` with the shuffled-layout control: same pixels, variables placed at random."""
+    return reencode(prepared, prepared.encoder.with_shuffled_layout(seed), x_exog)
 
 
 def check_target_not_in_exog(x_train: np.ndarray, y_train: np.ndarray, r2_threshold: float = 0.999) -> None:
