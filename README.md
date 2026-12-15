@@ -1,7 +1,5 @@
 # spatio_image_encoder
 
-# spatio_image_encoder
-
 Forecasting from **many correlated exogenous variables with short history** by turning each timestep into an image, so that a model can use *where* variables sit relative to each other.
 
 Status: research prototype, pre-results. Written for handoff, so it says what exists, what is broken, and what to do next, in priority order.
@@ -26,22 +24,41 @@ What exists in the literature, for positioning: time-series-to-image methods (GA
 
 ## 2. Repo contents and status
 
-| File | What it is |
+```
+src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTorch optional)
+    config.py               EncoderConfig = LayoutConfig + RenderConfig + ChannelConfig
+    layout.py               similarity layout, min-area-rectangle rotation, collision-free pixel assignment
+    derivatives.py          causal Savitzky-Golay derivatives, causal forward fill
+    render.py               variables -> pixels as a sparse linear map (point, disk, Gaussian splat)
+    encoder.py              SpatialTimeSeriesEncoder: fit on train rows, transform to frames
+    windows.py              chronological split, forecasting windows (frames, target history, targets)
+    pipeline.py             prepare_data: split, leakage check, fit on train, encode, window
+    synthetic.py            clustered synthetic data with known structure (P0 go/no-go)
+    torch_data.py           PyTorch Dataset adapter
+    utils.py                seed_everything
+tests/                      pytest suite (causality, train-only fitting, layout, windows, leakage)
+notebooks/                  the two benchmark notebooks (not yet ported; results invalid, see below)
+notebooks/legacy/           the original TensorFlow encoder template, kept for reference
+```
+
+| Path | What it is |
 |---|---|
-| `encoder_template` | Clean reusable code (Jupyter JSON, no extension). `SpatialTimeSeriesEncoder` (layout + SG channels + size strategies), `EndToEndVideoPipeline` (chronological split, encoder fitted on train only, builds `tf.data` videos), `build_video_cnn_tcn` (TimeDistributed CNN + TCN, from scratch), `prepare_for_finetuning`. TensorFlow/Keras. |
-| `NREL Wind Power Benchmark` | Notebook. 200 turbines + masts, target = total farm power, horizon 6. ResNet50 (ImageNet) per frame + temporal CNN / transformer / attention heads. |
-| `ElectricityL Benchmark` | Notebook. Electricity series + 1 lag, 96-step-ahead multi-target, ResNet50 regressor, one PatchTST-style metric cell. |
+| `src/spatio_image_encoder` | The representation. Framework-neutral: frames are float32 NumPy arrays of shape (time, channels, height, width). |
+| `notebooks/nrel_wind_power_benchmark.ipynb` | 200 turbines + masts, target = total farm power, horizon 6. ResNet50 (ImageNet) per frame + temporal CNN / transformer / attention heads. |
+| `notebooks/electricity_benchmark.ipynb` | Electricity series + 1 lag, 96-step-ahead multi-target, ResNet50 regressor, one PatchTST-style metric cell. |
+| `notebooks/legacy/encoder_template.ipynb` | Original TensorFlow template (`SpatialTimeSeriesEncoder`, `EndToEndVideoPipeline`, CNN-TCN). Superseded by the package. |
 
 Code runs on Kaggle GPUs. Datasets are private Kaggle datasets (`puritchansilpa/...`). Add the original sources and licences in section 6 before making the repo public.
 
 ### Known problems (fix before any number is reported)
 
-1. **Leakage in both benchmark notebooks.** `MinMaxScaler`, the DeepInsight layout (`it.fit(X_scaled)`), the per-channel scalers and the target scaler are all fitted on the **full** dataset before the chronological split. `encoder_template` does this correctly (split first, fit on train only). Port the notebooks onto the template and re-run everything. Existing numbers are not valid evidence.
-2. **No exogenous/endogenous split.** In both notebooks the target is built from columns that are also in the image (Electricity predicts the series themselves; NREL predicts the sum of `Power` columns that are image inputs). The central claim ("exogenous variables help") cannot be tested until the target's own history is a separate input and the exogenous variables are the image.
+1. **Leakage in both benchmark notebooks.** `MinMaxScaler`, the DeepInsight layout (`it.fit(X_scaled)`), the per-channel scalers and the target scaler are all fitted on the **full** dataset before the chronological split. The package fits everything on training rows only (`prepare_data`). Port the notebooks onto the package and re-run everything. Existing numbers are not valid evidence.
+2. **No exogenous/endogenous split.** In both notebooks the target is built from columns that are also in the image (Electricity predicts the series themselves; NREL predicts the sum of `Power` columns that are image inputs). The central claim ("exogenous variables help") cannot be tested until the target's own history is a separate input and the exogenous variables are the image. *Package:* `prepare_data` takes `x_exog` and `y` separately, returns the target history as its own input, and raises `TargetLeakageError` if the target is a linear function of same-timestep exogenous columns (as with the NREL sum of `Power` columns).
 3. **No baselines.** There is no LightGBM, linear, or raw-variable-token model on the same split. The only saved NREL result is weak (scaled MAE 0.175, RMSE 40.3 MW, R² 0.054 in the last saved output) and nothing to compare it against.
-4. **Pretrained ResNet50 is a confound.** The benchmarks use ImageNet weights, the template uses a from-scratch CNN. Any gain could come from pretraining rather than layout. Ablate it.
-5. **Derivative causality.** The notebooks use a shifted (causal) Savitzky-Golay. Verify the template's `savgol_filter` path is also causal, otherwise velocity/acceleration leak the future.
-6. **Housekeeping.** Notebooks have no `.ipynb` extension (GitHub will not render them); leftover mock-data cells ("8600 rows, 406 columns"); duplicate `kpca_gamma` key and `kcpa_random_state` typo in the template config; no seeds set globally; no requirements file.
+4. **Pretrained ResNet50 is a confound.** The benchmarks use ImageNet weights, the template uses a from-scratch CNN. Any gain could come from pretraining rather than layout. *Decision:* all backbones train from scratch, which also frees the channel count from RGB.
+5. **Derivative causality.** *Fixed in the package.* The template's `savgol_filter` was centred, so velocity and acceleration at t used t+1 and later. `causal_savgol` fits each polynomial on the trailing window and evaluates it at the last point; tests check that changing future rows never changes past frames. (The notebooks' shifted filter was causal but lagged by half a window.)
+6. **Housekeeping.** *Mostly done:* notebooks renamed to `.ipynb` under `notebooks/`; kPCA config bugs fixed; `seed_everything`; `pyproject.toml` and `requirements.txt`. Still open: leftover mock-data cells ("8600 rows, 406 columns") in the notebooks.
+7. **Other encoder bugs fixed in the package.** Frames were `uint8` after a sigmoid squash (quantised, and a z-score of 0 looked like background); anti-aliased circles blended values into the background; colliding variables overwrote each other; coordinates were scaled with the image height on both axes; and each split was transformed separately, so derivatives at the start of validation and test had no history. Frames are now float32 z-scores, shared pixels average, collisions can be resolved by optimal assignment (`collisions="resolve"`, the default), and the whole series is encoded once with causal operations.
 
 ---
 
@@ -49,26 +66,35 @@ Code runs on Kaggle GPUs. Datasets are private Kaggle datasets (`puritchansilpa/
 
 CNN-TCN is two generic pieces glued together and adds nothing to the contribution. Replace it with backbones that (a) model space and time jointly and (b) **know where variables are**. Plain convolutions are translation-equivariant, so a filter cannot tell *which* variable it is looking at.
 
-### Input spec (change from current 224x224 RGB)
+### Input spec (implemented in `ChannelConfig` and `RenderConfig`)
 
-Per timestep, a small grid (start 32x32 or 64x64; 224x224 mostly wastes capacity on an image with a few hundred isolated blobs):
+Per timestep, a small grid (default 32x32; 224x224 mostly wastes capacity on an image with a few hundred isolated blobs).
 
-- channel 0: value
-- channel 1: velocity (causal)
-- channel 2: acceleration (causal)
-- channel 3: occupancy mask (which pixels hold a variable)
-- channels 4-5: CoordConv x, y
-- optional: Gaussian splat of each variable instead of a single pixel (ablate)
+Dynamic channels, stored per frame (`ChannelConfig.dynamic`):
+
+- `value`: z-score using training mean and std
+- `velocity`, `acceleration`: causal Savitzky-Golay derivatives, z-scored on train
+- `missing` (optional): 1 where the value was missing and forward-filled
+
+Static channels, identical for every frame and returned once by `static_channels()` (`ChannelConfig.static`):
+
+- `mask`: occupancy (which pixels hold a variable)
+- `coord_x`, `coord_y`: CoordConv
+- `variance`, `target_corr` (optional): per-variable attributes drawn at each variable's pixel, replacing blob size as a way to show them
+
+Splat (`RenderConfig.splat`, ablate): `point` (default), `disk` with the original size strategies, or `gaussian`.
 
 The target's own recent history goes in as a **separate vector branch** and is given to every model, baselines included, so that "exogenous on/off" is a clean ablation.
 
-### Backbones to implement (in this order)
+### Backbones (decided; PyTorch)
 
-1. **ConvLSTM + CoordConv (default).** Keras has `ConvLSTM2D` built in, so this is a small change. Global pool, then MLP head to the horizon.
-2. **SimVP-style** (conv encoder, translator, decoder/pooled head; no recurrence). Larger receptive field, so distant variables in the layout can interact. No TF reference implementation exists, so write a small one, or port the project to PyTorch (probably worth it if a third backbone is wanted).
-3. **Optional: small ViT with distance-biased attention** (2D relative-position bias or ALiBi-style bias from pixel distance). Makes spacing explicit.
+The three differ in how much they rely on neighbouring pixels, which is what the layout controls. The layout's benefit should be largest for ConvLSTM and smallest for PredFormer; a benefit on all three is the strongest evidence.
 
-Skip PredRNN: it is built for long, complex video and is not worth the tuning cost at short history.
+1. **ConvLSTM** (Shi et al., 2015): recurrent, local convolutions. Established default.
+2. **SimVP with gSTA / TAU** (Gao et al., 2022; Tan et al., 2023): recurrent-free, large-kernel gated attention, so distant variables can interact. Implemented in [OpenSTL](https://github.com/chengtan9907/OpenSTL) alongside ConvLSTM.
+3. **PredFormer** (Tang et al., 2024): pure transformer, global attention; position enters only through its encoding (add a 2D relative-position bias). New.
+
+Each uses its encoder (or translator) output with a pooled regression head, plus the target-history branch. Skipped: PredRNN (built for long video, costly to tune), Earthformer, ViViT and VideoMamba (data-hungry), VMRNN (less mature).
 
 **Rules:** match parameter counts and tuning budget across your models and baselines; report mean and std over at least 5 seeds; keep the same backbone for every layout ablation. The main evidence is that the layout benefit appears on two or three very different backbones.
 
@@ -79,7 +105,7 @@ Skip PredRNN: it is built for long, complex video and is not worth the tuning co
 Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t-SNE/UMAP).
 
 **P0, go/no-go (do first, before building anything else)**
-- Layout vs **shuffled layout** (same pixels, variables placed randomly) on the synthetic set and one real set. If the layout does not beat shuffled, stop and rethink. This is the single most important result in the project.
+- Layout vs **shuffled layout** (same pixels, variables placed randomly; `encoder.with_shuffled_layout(seed)`) on the synthetic set (`make_clustered_exogenous`) and one real set. If the layout does not beat shuffled, stop and rethink. This is the single most important result in the project.
 
 **P1, main table**
 - Layout vs raw variable tokens with learned identity embeddings (same backbone family, no image).
@@ -92,9 +118,8 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 
 **P3, ablations**
 - Layout method: DeepInsight (t-SNE, UMAP, PaCMAP), PCA, correlation-based, random.
-- Differential channels on/off; single pixel vs Gaussian splat.
-- Grid resolution and collision rate (the notebooks already have `analyze_overlap`).
-- Pretrained vs from-scratch CNN.
+- Differential channels on/off; single pixel vs disk vs Gaussian splat; static attribute channels (`variance`, `target_corr`) on/off.
+- Grid resolution and collision rate (`Layout.collision_report()`; `collisions="allow"` vs `"resolve"`).
 - Layout refit schedule (static vs refit on a rolling window) to test drift.
 - Optional extension: layout built from lagged relationships to the target (cross-correlation or Granger-style) instead of plain feature similarity.
 
@@ -111,12 +136,18 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 
 ## 5. Baselines (checklist)
 
-- [ ] Seasonal naive
-- [ ] Ridge / ARIMAX with lags
-- [ ] LightGBM on lag features
-- [ ] Raw-token transformer with identity embeddings
-- [ ] Graph model over similarity graph
-- [ ] TimeXer or PatchTST with covariates
+Five main baselines, chosen to answer different objections:
+
+- [ ] **LightGBM on lag features**: the strong tabular baseline; if it wins, the image adds nothing in practice.
+- [ ] **TimeXer**: the current exogenous-variable transformer (endogenous patches + exogenous variate tokens).
+- [ ] **iTransformer**: one token per variable with no positions, so it is the same information as the image without the layout.
+- [ ] **PatchTST**: channel-independent; on the target alone it measures what the exogenous variables add.
+- [ ] **MTGNN with a fixed similarity graph** (built from the same training correlations as the layout): the same neighbourhood information without pixels.
+
+Sanity floor (cheap, always report): seasonal naive; ridge with lags.
+
+Library note (checked in source): in neuralforecast only TSMixerx, TimeXer, TFT, NHITS, NBEATSx and TiDE accept historical exogenous variables; iTransformer, TimesNet and Informer accept future-known ones only, and PatchTST and DLinear accept none. Run iTransformer and PatchTST through Time-Series-Library (`--features MS`) instead, and state the input each baseline saw.
+
 - [ ] Optional context only: zero-shot foundation model with covariates (Chronos-2 or TabPFN-TS). Frame it as context, not a head-to-head claim.
 
 ---
@@ -142,7 +173,7 @@ Deliverable: this repo + a 4-6 page technical note, then an arXiv version if the
 
 | By | Goal |
 |---|---|
-| ~Dec 20 | Refactor onto the template (train-only fits, causal derivatives, exogenous/endogenous split); `.ipynb` renames, seeds, `requirements.txt`. P0 go/no-go on synthetic + NREL. |
+| ~Dec 20 | ~~Refactor encoder (train-only fits, causal derivatives, exogenous/endogenous split); `.ipynb` renames, seeds, `requirements.txt`.~~ Done in `src/`. Port notebooks; P0 go/no-go on synthetic + NREL. |
 | ~Dec 27 | Appliances + Electricity runs; backbone 1 and 2; LightGBM, raw-token and graph baselines. |
 | ~Jan 3 | History sweep, remaining ablations, layout figure. **Freeze experiments.** |
 | Jan 4-8 | Write the note; clean the repo; README results table. |
@@ -172,9 +203,46 @@ Gap statement for related work: existing image methods encode time, existing exo
 
 - Are exogenous variables known in advance over the forecast window (calendar, weather forecast) or only observed up to now? This changes which baselines apply and what horizons are defensible. Current plan: past-only.
 - Does the NREL dataset include turbine coordinates?
-- Stay in TensorFlow or port to PyTorch? PyTorch is easier for SimVP and attention-bias variants.
+- ~~Stay in TensorFlow or port to PyTorch?~~ PyTorch (OpenSTL and PredFormer are PyTorch). The encoder itself is NumPy and framework-neutral.
 - Data licences: confirm that the Kaggle copies may be redistributed or point only to the originals.
 
 ## 10. Running
 
-Kaggle notebook with GPU. Notebooks currently `pip install pyDeepInsight grad-cam torchcam pacmap`; `umap-learn` is optional. Pin versions and add a `requirements.txt` as part of the Dec 20 refactor.
+Install (Python 3.10+):
+
+```bash
+pip install -e ".[dev]"          # add ,umap and/or ,torch as needed
+```
+
+Run the tests:
+
+```bash
+pytest
+```
+
+Minimal use:
+
+```python
+from spatio_image_encoder import (
+    ChronologicalSplit, EncoderConfig, LayoutConfig, SpatialTimeSeriesEncoder,
+    WindowSpec, make_clustered_exogenous, prepare_data, seed_everything,
+)
+
+seed_everything(0)
+data = make_clustered_exogenous(n_steps=3000, seed=0)       # or your own (T, N) array and (T,) target
+encoder = SpatialTimeSeriesEncoder(EncoderConfig(layout=LayoutConfig(method="tsne", metric="abs_correlation")))
+spec = WindowSpec(seq_len=12, horizons=(6,))
+split = ChronologicalSplit.from_ratios(len(data.y), train=0.7, val=0.15)
+
+prepared = prepare_data(data.x, data.y, encoder, spec, split)
+sample = prepared.windows["train"][0]
+sample["frames"].shape    # (seq_len, channels, H, W)
+sample["y_hist"].shape    # target history, a separate input
+prepared.encoder.static_channels().shape   # (mask, coord_x, coord_y)
+
+shuffled = prepared.encoder.with_shuffled_layout(seed=1)    # P0 control: same pixels, random placement
+```
+
+For PyTorch (`pip install -e ".[torch]"`): `from spatio_image_encoder.torch_data import TorchFrameWindows`, then wrap a part with `TorchFrameWindows(prepared.windows["train"])`.
+
+The benchmark notebooks ran on Kaggle with a GPU and `pip install pyDeepInsight grad-cam torchcam pacmap`; they predate the package and are kept until ported.
