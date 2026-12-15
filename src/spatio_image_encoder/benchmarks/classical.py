@@ -73,10 +73,11 @@ class SeasonalNaive(Forecaster):
 
 
 class LagRidge(Forecaster):
-    """Ridge regression on lag features, one multi-output fit.
+    """Ridge regression on lag features.
 
-    ``alpha`` is chosen on the validation windows from ``alphas``; the model
-    is then the one fitted on train only, like the early-stopped networks.
+    ``alpha`` is chosen per horizon and target on the validation windows from
+    ``alphas``; the model is fitted on train only, like the early-stopped
+    networks.
     """
 
     def __init__(
@@ -91,7 +92,7 @@ class LagRidge(Forecaster):
         self.exog_lags = exog_lags
         self.uses_exog = use_exog
         self.model_: Ridge | None = None
-        self.alpha_: float | None = None
+        self.alpha_: np.ndarray | None = None
 
     def _features(self, data: BenchmarkData, part: str) -> np.ndarray:
         return lag_features(data, part, self.exog_lags, use_exog=self.uses_exog)
@@ -101,13 +102,15 @@ class LagRidge(Forecaster):
         y_tr = data.targets("train").reshape(len(x_tr), -1)
         x_va = self._features(data, "val")
         y_va = data.targets("val").reshape(len(x_va), -1)
-        best = None
-        for alpha in self.alphas:
+        # One alpha per output (horizon x target): short horizons usually
+        # want the exogenous lags shrunk much harder than long ones.
+        scores = np.empty((len(self.alphas), y_tr.shape[1]))
+        for a, alpha in enumerate(self.alphas):
             model = Ridge(alpha=alpha).fit(x_tr, y_tr)
-            score = np.mean((model.predict(x_va) - y_va) ** 2) if len(x_va) else 0.0
-            if best is None or score < best[0]:
-                best = (score, alpha, model)
-        _, self.alpha_, self.model_ = best
+            pred = model.predict(x_va).reshape(len(x_va), -1)
+            scores[a] = np.mean((pred - y_va) ** 2, axis=0) if len(x_va) else 0.0
+        self.alpha_ = np.asarray(self.alphas)[scores.argmin(axis=0)]
+        self.model_ = Ridge(alpha=self.alpha_).fit(x_tr, y_tr)
         return self
 
     def predict(self, data: BenchmarkData, part: str) -> np.ndarray:

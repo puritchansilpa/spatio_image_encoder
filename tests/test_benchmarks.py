@@ -115,12 +115,24 @@ def test_lag_features_are_causal(setup):
     np.testing.assert_allclose(feats[:, 0], data.y[data.ends["val"], 0])  # lag 0 first
 
 
+def _mse_at(pred, data, horizon):
+    rows = evaluate(pred, data, "test")
+    return next(r["mse"] for r in rows if r["scale"] == "scaled" and r["horizon"] == horizon)
+
+
 def test_ridge_uses_exogenous_signal(setup):
+    """At 6 steps the lead-6 and lead-24 clusters are informative; the target history alone is not enough."""
     _, _, data = setup
-    naive = evaluate(SeasonalNaive().predict(data, "test"), data, "test")[0]["mse"]
-    with_exog = evaluate(LagRidge().fit(data).predict(data, "test"), data, "test")[0]["mse"]
-    without = evaluate(LagRidge(use_exog=False).fit(data).predict(data, "test"), data, "test")[0]["mse"]
-    assert with_exog < without < naive
+    naive = _mse_at(SeasonalNaive().predict(data, "test"), data, 6)
+    with_exog = _mse_at(LagRidge().fit(data).predict(data, "test"), data, 6)
+    without = _mse_at(LagRidge(use_exog=False).fit(data).predict(data, "test"), data, 6)
+    assert with_exog < 0.85 * min(without, naive)
+
+
+def test_ridge_alpha_is_chosen_per_horizon(setup):
+    _, _, data = setup
+    model = LagRidge().fit(data)
+    assert model.alpha_.shape == (data.n_horizons * data.n_targets,)
 
 
 def test_lightgbm_beats_naive(setup):
@@ -220,21 +232,26 @@ def test_variable_tokens_are_permutation_equivariant(setup, name):
 
 
 def test_timexer_learns_from_exogenous_lead():
-    """The target follows the informative clusters 6 steps later, so a 6-step forecast needs them.
+    """A 6-step forecast needs the lead-6 and lead-24 clusters.
 
-    Synthetic columns are shuffled and identically distributed, so only the
-    identity-embedding variant can learn which ones matter.
+    Synthetic columns are shuffled and look alike, so the identity-embedding
+    variant is used: the published model cannot tell which ones matter.
     """
     _, models = _torch_models()
     from spatio_image_encoder.benchmarks.nn import TimeXer, TorchForecaster, TrainConfig
 
-    _, prepared = _prepare(n_steps=2500, horizons=(6,))
+    _, prepared = _prepare(n_steps=4000, horizons=(6,))
     data = make_benchmark_data(prepared)
     cfg = TrainConfig(epochs=60, patience=10, device="cpu")
     model = TorchForecaster(TimeXer, cfg, identity_embedding=True, use_norm=False, **SMALL).fit(data)
-    mse = evaluate(model.predict(data, "test"), data, "test")[0]["mse"]
-    naive = evaluate(SeasonalNaive().predict(data, "test"), data, "test")[0]["mse"]
-    assert mse < 0.5 * naive
+
+    def mse(m):
+        return evaluate(m.predict(data, "test"), data, "test")[0]["mse"]
+
+    target_only = mse(LagRidge(use_exog=False).fit(data))
+    with_exog = mse(LagRidge().fit(data))
+    assert mse(model) < 0.9 * min(target_only, mse(SeasonalNaive()))  # it uses the exogenous variables
+    assert mse(model) < 1.15 * with_exog  # and about as well as ridge does
     assert model.history_.best_epoch >= 0
 
 

@@ -28,12 +28,13 @@ What exists in the literature, for positioning: time-series-to-image methods (GA
 src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTorch optional)
     config.py               EncoderConfig = LayoutConfig + RenderConfig + ChannelConfig
     layout.py               similarity layout, min-area-rectangle rotation, collision-free pixel assignment
+    layout_quality.py       layout quality report; tune grid size, perplexity and splat size on train data
     derivatives.py          causal Savitzky-Golay derivatives, causal forward fill
     render.py               variables -> pixels as a sparse linear map (point, disk, Gaussian splat)
     encoder.py              SpatialTimeSeriesEncoder: fit on train rows, transform to frames
     windows.py              chronological split, forecasting windows (frames, target history, targets)
     pipeline.py             prepare_data: split, leakage check, fit on train, encode, window
-    synthetic.py            clustered synthetic data with known structure (P0 go/no-go)
+    synthetic.py            synthetic data with known structure: clusters, moving front (P0 go/no-go)
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
     benchmarks/             baselines scored on exactly the image model's windows
@@ -110,7 +111,7 @@ Each uses its encoder (or translator) output with a pooled regression head, plus
 Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t-SNE/UMAP).
 
 **P0, go/no-go (do first, before building anything else)**
-- Layout vs **shuffled layout** (same pixels, variables placed randomly; `encoder.with_shuffled_layout(seed)`) on the synthetic set (`make_clustered_exogenous`) and one real set. If the layout does not beat shuffled, stop and rethink. This is the single most important result in the project.
+- Layout vs **shuffled layout** (same pixels, variables placed randomly; `encoder.with_shuffled_layout(seed)`) on both synthetic sets (`make_clustered_exogenous`, `make_moving_front`) and one real set. If the layout does not beat shuffled, stop and rethink. This is the single most important result in the project.
 
 **P1, main table**
 - Layout vs raw variable tokens with learned identity embeddings (same backbone family, no image).
@@ -134,7 +135,7 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 **Protocol (non-negotiable)**
 - Chronological split, then fit scaler, layout and size strategy on train only. Rolling-origin evaluation where possible.
 - Past-only exogenous inputs at first (no future covariates). State this plainly.
-- Horizon short to medium for the sampling rate; avoid claims at long horizons.
+- Horizons 1, 6 and 24 steps, predicted jointly and reported separately (10 min, 1 h, 4 h for 10-minute data). The exogenous benefit should differ by horizon; report the curve, not one number.
 - Report MSE and MAE on a clearly stated scale, plus the shuffled-layout and baseline numbers in the same table.
 
 ---
@@ -167,7 +168,8 @@ Aim for 3 to 4. A negative result on a boundary dataset makes the paper more cre
 
 | Role | Dataset | Notes |
 |---|---|---|
-| Controlled | **Synthetic** (to build) | Exogenous variables generated from latent clusters; the target depends on known clusters. Shows whether the layout helps when it should and whether it recovers the true structure. Cheap, fast, run first. |
+| Controlled | **Synthetic clusters** (`make_clustered_exogenous`) | 200 variables in 8 correlated clusters, 8,000 steps. The target follows three clusters with leads 1, 6 and 24 steps (the 6-step one through a wind-power-like curve) plus its own AR noise; columns differ in noise level and texture. Tests whether the layout groups clusters and whether models find the right variables per horizon. Even with the true cluster signals the 24-step gain is small (raise `weights` for the 24-step cluster to change that). |
+| Controlled | **Synthetic moving front** (`make_moving_front`) | 200 sensors on a field crossed by a disturbance (frozen turbulence); the target is at the downstream edge, so each sensor leads it by its distance upwind and only sensors in the target's lane matter. Relevance depends on position, as on a wind farm; true coordinates are returned for the `given` layout and for comparing a learned layout with geography. Exogenous sensors cut ridge's 24-step error by about 60%. |
 | Real, spatial | **NREL wind** (already in repo) | 200 turbines + masts. Check whether turbine coordinates are in the data; if yes, this gives the layout-vs-geography figure. Needs the endogenous/exogenous split in section 2. SDWPF (KDD Cup 2022) is an alternative if coordinates are missing. |
 | Real, sensors | **UCI Appliances energy** | Indoor room sensors plus weather, small and quick. Only ~27 variables, so the layout benefit may be modest; check with a cheap run first. |
 | Boundary | **Electricity** (already in repo) | Series are mostly self-similar with no true exogenous structure, so expect little or no gain. Keep it as the honest negative case. UCI Air Quality is a second boundary option. |
@@ -238,9 +240,9 @@ from spatio_image_encoder import (
 )
 
 seed_everything(0)
-data = make_clustered_exogenous(n_steps=3000, seed=0)       # or your own (T, N) array and (T,) target
+data = make_clustered_exogenous(seed=0)                     # or make_moving_front(), or your own (T, N) array and (T,) target
 encoder = SpatialTimeSeriesEncoder(EncoderConfig(layout=LayoutConfig(method="tsne", metric="abs_correlation")))
-spec = WindowSpec(seq_len=12, horizons=(6,))
+spec = WindowSpec(seq_len=12, horizons=(1, 6, 24))
 split = ChronologicalSplit.from_ratios(len(data.y), train=0.7, val=0.15)
 
 prepared = prepare_data(data.x, data.y, encoder, spec, split)
@@ -250,6 +252,17 @@ sample["y_hist"].shape    # target history, a separate input
 prepared.encoder.static_channels().shape   # (mask, coord_x, coord_y)
 
 shuffled = prepared.encoder.with_shuffled_layout(seed=1)    # P0 control: same pixels, random placement
+prepared.encoder.layout_quality(data.x[: split.train_end])  # trustworthiness, neighbour recall, spacing, ...
+```
+
+To choose grid size, perplexity and splat size from training data instead of the defaults:
+
+```python
+from spatio_image_encoder import tune_layout
+
+tuning = tune_layout(data.x[: split.train_end], EncoderConfig(layout=LayoutConfig(method="tsne", metric="abs_correlation")))
+print(tuning.summary())                                     # every candidate, the chosen one marked
+encoder = SpatialTimeSeriesEncoder(tuning.config)
 ```
 
 Baselines on the same windows (`pip install -e ".[benchmarks]"` for torch and LightGBM):

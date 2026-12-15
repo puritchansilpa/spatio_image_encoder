@@ -29,15 +29,16 @@ class WindowSpec:
     Attributes:
         seq_len: Number of frames per sample.
         frame_skip: Steps between consecutive frames.
-        horizons: Steps ahead of t to predict, e.g. (6,) for one point or
-            tuple(range(1, 25)) for a full 24-step path.
+        horizons: Steps ahead of t to predict, predicted jointly. The
+            default (1, 6, 24) is the project standard (10 min, 1 h and 4 h
+            for 10-minute data); use tuple(range(1, 25)) for a full path.
         target_history: Length of the target-history input. Defaults to the
             span the frames cover, (seq_len - 1) * frame_skip + 1.
     """
 
     seq_len: int = 12
     frame_skip: int = 1
-    horizons: tuple[int, ...] = (6,)
+    horizons: tuple[int, ...] = (1, 6, 24)
     target_history: int | None = None
 
     def __post_init__(self) -> None:

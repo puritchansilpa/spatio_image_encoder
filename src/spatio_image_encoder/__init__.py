@@ -7,7 +7,7 @@ from .layout import Layout, fit_layout
 from .layout_quality import LayoutQuality, LayoutTuning, layout_quality, tune_layout
 from .pipeline import PreparedData, TargetLeakageError, check_target_not_in_exog, prepare_data
 from .render import Raster, build_raster
-from .synthetic import SyntheticSeries, make_clustered_exogenous
+from .synthetic import MovingFrontSeries, SyntheticSeries, make_clustered_exogenous, make_moving_front, power_curve
 from .utils import seed_everything
 from .windows import ChronologicalSplit, FrameWindows, WindowSpec, window_ends
 
@@ -20,6 +20,7 @@ __all__ = [
     "LayoutConfig",
     "LayoutQuality",
     "LayoutTuning",
+    "MovingFrontSeries",
     "PreparedData",
     "Raster",
     "RenderConfig",
@@ -34,6 +35,8 @@ __all__ = [
     "fit_layout",
     "layout_quality",
     "make_clustered_exogenous",
+    "make_moving_front",
+    "power_curve",
     "prepare_data",
     "seed_everything",
     "tune_layout",
