@@ -176,6 +176,17 @@ class SpatialTimeSeriesEncoder:
             return np.zeros((0, *self.raster_.resolution), dtype=np.float32)
         return np.stack(maps).astype(np.float32)
 
+    def layout_quality(self, x_train: np.ndarray, metric: str = "abs_correlation", k: int = 10):
+        """Score the fitted layout against the training similarity (see ``layout_quality``).
+
+        Pass the same training rows used in ``fit``. The shuffled copy from
+        ``with_shuffled_layout`` gives the random-placement reference.
+        """
+        from .layout_quality import layout_quality
+
+        self._check_fitted()
+        return layout_quality(self.layout_, self.scale(x_train), metric=metric, k=k)
+
     # ------------------------------------------------------------- controls
 
     def with_shuffled_layout(self, seed: int) -> SpatialTimeSeriesEncoder:

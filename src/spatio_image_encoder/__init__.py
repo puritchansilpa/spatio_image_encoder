@@ -4,6 +4,7 @@ from .config import ChannelConfig, EncoderConfig, LayoutConfig, RenderConfig
 from .derivatives import causal_forward_fill, causal_savgol
 from .encoder import SpatialTimeSeriesEncoder
 from .layout import Layout, fit_layout
+from .layout_quality import LayoutQuality, LayoutTuning, layout_quality, tune_layout
 from .pipeline import PreparedData, TargetLeakageError, check_target_not_in_exog, prepare_data
 from .render import Raster, build_raster
 from .synthetic import SyntheticSeries, make_clustered_exogenous
@@ -17,6 +18,8 @@ __all__ = [
     "FrameWindows",
     "Layout",
     "LayoutConfig",
+    "LayoutQuality",
+    "LayoutTuning",
     "PreparedData",
     "Raster",
     "RenderConfig",
@@ -29,9 +32,11 @@ __all__ = [
     "causal_savgol",
     "check_target_not_in_exog",
     "fit_layout",
+    "layout_quality",
     "make_clustered_exogenous",
     "prepare_data",
     "seed_everything",
+    "tune_layout",
     "window_ends",
 ]
 
