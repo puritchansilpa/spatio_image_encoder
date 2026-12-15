@@ -1,0 +1,163 @@
+"""One training loop for every neural baseline, so tuning budgets match."""
+
+from __future__ import annotations
+
+import copy
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+from torch import nn
+
+from ...utils import seed_everything
+from ..base import Forecaster
+from ..data import BenchmarkData
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Optimisation settings shared by all neural baselines.
+
+    Use the same values for the image backbones. Training stops when the
+    validation MSE has not improved for ``patience`` epochs, and the best
+    epoch's weights are kept.
+    """
+
+    epochs: int = 100
+    batch_size: int = 64
+    lr: float = 1e-3
+    weight_decay: float = 0.0
+    patience: int = 10
+    grad_clip: float | None = 5.0
+    device: str | None = None
+    max_train_batches: int | None = None  # cap per epoch, for smoke tests
+
+    def resolved_device(self) -> torch.device:
+        if self.device is not None:
+            return torch.device(self.device)
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+@dataclass
+class TrainHistory:
+    train_loss: list[float] = field(default_factory=list)
+    val_loss: list[float] = field(default_factory=list)
+    best_epoch: int = -1
+    seconds: float = 0.0
+
+
+class _Batcher:
+    """Gathers (x, y_hist, target) batches by index from tensors kept on the device."""
+
+    def __init__(self, data: BenchmarkData, device: torch.device) -> None:
+        self.x = torch.as_tensor(data.x, dtype=torch.float32, device=device)
+        self.y = torch.as_tensor(data.y, dtype=torch.float32, device=device)
+        self.data = data
+        self.device = device
+        self.offsets = torch.arange(data.lookback, device=device) - data.lookback + 1
+        self.horizons = torch.as_tensor(data.horizons, device=device)
+
+    def batches(self, part: str, batch_size: int, shuffle: bool, generator: torch.Generator | None = None):
+        ends = torch.as_tensor(self.data.ends[part], device=self.device)
+        order = (
+            torch.randperm(len(ends), generator=generator).to(self.device)
+            if shuffle
+            else torch.arange(len(ends), device=self.device)
+        )
+        for start in range(0, len(ends), batch_size):
+            t = ends[order[start : start + batch_size]]
+            hist = t[:, None] + self.offsets[None, :]
+            targ = t[:, None] + self.horizons[None, :]
+            yield self.x[hist], self.y[hist], self.y[targ]
+
+
+class TorchForecaster(Forecaster):
+    """Wraps a baseline network with the shared training loop.
+
+    Args:
+        model_cls: A module class with ``from_data(data, **model_kwargs)`` and
+            ``forward(x, y_hist) -> (B, n_horizons, n_targets)``.
+        train: Shared optimisation settings.
+        seed: Seeds initialisation and batch order.
+        **model_kwargs: Architecture hyperparameters.
+    """
+
+    def __init__(self, model_cls: type[nn.Module], train: TrainConfig | None = None, seed: int = 0, **model_kwargs) -> None:
+        super().__init__(seed)
+        self.model_cls = model_cls
+        self.train_config = train or TrainConfig()
+        self.model_kwargs = model_kwargs
+        self.uses_exog = getattr(model_cls, "uses_exog", True)
+        self.model_: nn.Module | None = None
+        self.history_: TrainHistory | None = None
+
+    @property
+    def n_parameters(self) -> int:
+        if self.model_ is None:
+            raise RuntimeError("call fit() first")
+        return sum(p.numel() for p in self.model_.parameters() if p.requires_grad)
+
+    def fit(self, data: BenchmarkData) -> TorchForecaster:
+        cfg = self.train_config
+        seed_everything(self.seed)
+        device = cfg.resolved_device()
+        model = self.model_cls.from_data(data, **self.model_kwargs).to(device)
+        optimiser = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        loss_fn = nn.MSELoss()
+        batcher = _Batcher(data, device)
+        generator = torch.Generator().manual_seed(self.seed)
+        history = TrainHistory()
+        best_state, best_val, stale = None, np.inf, 0
+        started = time.perf_counter()
+
+        for epoch in range(cfg.epochs):
+            model.train()
+            losses = []
+            for i, (x, y_hist, target) in enumerate(batcher.batches("train", cfg.batch_size, True, generator)):
+                if cfg.max_train_batches is not None and i >= cfg.max_train_batches:
+                    break
+                optimiser.zero_grad()
+                loss = loss_fn(model(x, y_hist), target)
+                loss.backward()
+                if cfg.grad_clip is not None:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                optimiser.step()
+                losses.append(loss.item())
+            history.train_loss.append(float(np.mean(losses)) if losses else float("nan"))
+
+            val = self._mse(model, batcher, "val") if len(data.ends["val"]) else history.train_loss[-1]
+            history.val_loss.append(val)
+            if val < best_val:
+                best_val, best_state, stale = val, copy.deepcopy(model.state_dict()), 0
+                history.best_epoch = epoch
+            else:
+                stale += 1
+                if stale >= cfg.patience:
+                    break
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+        history.seconds = time.perf_counter() - started
+        self.model_, self.history_ = model, history
+        return self
+
+    def predict(self, data: BenchmarkData, part: str) -> np.ndarray:
+        if self.model_ is None:
+            raise RuntimeError("call fit() first")
+        device = next(self.model_.parameters()).device
+        return self._predict(self.model_, _Batcher(data, device), part)
+
+    def _predict(self, model: nn.Module, batcher: _Batcher, part: str) -> np.ndarray:
+        model.eval()
+        outs = []
+        with torch.no_grad():
+            for x, y_hist, _ in batcher.batches(part, max(self.train_config.batch_size, 256), False):
+                outs.append(model(x, y_hist).cpu().numpy())
+        if not outs:
+            return np.zeros((0, batcher.data.n_horizons, batcher.data.n_targets))
+        return np.concatenate(outs).astype(np.float64)
+
+    def _mse(self, model: nn.Module, batcher: _Batcher, part: str) -> float:
+        pred = self._predict(model, batcher, part)
+        return float(np.mean((pred - batcher.data.targets(part)) ** 2))

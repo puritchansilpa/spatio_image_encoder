@@ -139,6 +139,22 @@ class SpatialTimeSeriesEncoder:
             channels.append(self.raster_.render(values))
         return np.stack(channels, axis=1)
 
+    def scale(self, x: np.ndarray) -> np.ndarray:
+        """The values the ``value`` channel draws, before rendering, shape (time, n_variables).
+
+        Z-scored with the training statistics, forward-filled (0 before the
+        first observation) and clipped like the frames. Baselines that take
+        the variables as columns use this, so they see the same numbers as
+        the image.
+        """
+        self._check_fitted()
+        x = _as_2d(x, "x")
+        if x.shape[1] != self.mean_.shape[0]:
+            raise ValueError(f"expected {self.mean_.shape[0]} variables, got {x.shape[1]}")
+        z = causal_forward_fill(self._standardize(x), 0.0)
+        clip = self.config.channels.clip
+        return np.clip(z, -clip, clip) if clip is not None else z
+
     def fit_transform(self, x_train: np.ndarray, y_train: np.ndarray | None = None, **kwargs) -> np.ndarray:
         return self.fit(x_train, y_train, **kwargs).transform(x_train)
 

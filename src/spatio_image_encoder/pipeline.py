@@ -22,6 +22,8 @@ class PreparedData:
         encoder: The fitted encoder.
         frames: Encoded frames for the whole series, (time, channels, H, W).
         static: Static channels, (n_static, H, W).
+        x_scaled: Exogenous values as the ``value`` channel sees them, before
+            rendering, (time, n_variables). For baselines that take columns.
         y_scaled: Target scaled with training mean and std, (time, n_targets).
         target_mean, target_std: Training statistics for undoing the scaling.
         split: The chronological split.
@@ -32,6 +34,7 @@ class PreparedData:
     encoder: SpatialTimeSeriesEncoder
     frames: np.ndarray
     static: np.ndarray
+    x_scaled: np.ndarray
     y_scaled: np.ndarray
     target_mean: np.ndarray
     target_std: np.ndarray
@@ -97,6 +100,7 @@ def prepare_data(
         encoder=encoder,
         frames=frames,
         static=encoder.static_channels(),
+        x_scaled=encoder.scale(x).astype(np.float32),
         y_scaled=y_scaled,
         target_mean=target_mean,
         target_std=target_std,

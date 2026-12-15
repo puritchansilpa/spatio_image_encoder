@@ -36,6 +36,11 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     synthetic.py            clustered synthetic data with known structure (P0 go/no-go)
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
+    benchmarks/             baselines scored on exactly the image model's windows
+        data.py             BenchmarkData (same anchors, scaling and values), similarity graph
+        classical.py        seasonal naive, ridge and LightGBM on lag features
+        nn/                 TimeXer, iTransformer, PatchTST, MTGNN (PyTorch) + shared training loop
+        runner.py           default_baselines, run_benchmark over seeds, results table
 tests/                      pytest suite (causality, train-only fitting, layout, windows, leakage)
 notebooks/                  the two benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
@@ -136,17 +141,21 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 
 ## 5. Baselines (checklist)
 
+Implemented in `spatio_image_encoder.benchmarks`. Every baseline uses the image model's split, anchor times, target scaling and exogenous values (`prepared.x_scaled`, what the `value` channel draws), and all neural baselines share one training loop (`TrainConfig`: Adam, early stopping on validation MSE). The networks are ported from the Time-Series-Library (TimeXer, iTransformer, PatchTST) and the MTGNN authors' code; each file lists its few deviations (horizon head instead of a 1..pred_len path, no timestamp features, patch length for short histories).
+
 Five main baselines, chosen to answer different objections:
 
-- [ ] **LightGBM on lag features**: the strong tabular baseline; if it wins, the image adds nothing in practice.
-- [ ] **TimeXer**: the current exogenous-variable transformer (endogenous patches + exogenous variate tokens).
-- [ ] **iTransformer**: one token per variable with no positions, so it is the same information as the image without the layout.
-- [ ] **PatchTST**: channel-independent; on the target alone it measures what the exogenous variables add.
-- [ ] **MTGNN with a fixed similarity graph** (built from the same training correlations as the layout): the same neighbourhood information without pixels.
+- [x] **LightGBM on lag features**: the strong tabular baseline; if it wins, the image adds nothing in practice.
+- [x] **TimeXer**: the current exogenous-variable transformer (endogenous patches + exogenous variate tokens).
+- [x] **iTransformer**: one token per variable with no positions, so it is the same information as the image without the layout.
+- [x] **PatchTST**: channel-independent; on the target alone it measures what the exogenous variables add.
+- [x] **MTGNN with a fixed similarity graph** (built from the same training correlations as the layout): the same neighbourhood information without pixels.
 
-Sanity floor (cheap, always report): seasonal naive; ridge with lags.
+Sanity floor (cheap, always report): seasonal naive; ridge with lags. Both implemented.
 
-Library note (checked in source): in neuralforecast only TSMixerx, TimeXer, TFT, NHITS, NBEATSx and TiDE accept historical exogenous variables; iTransformer, TimesNet and Informer accept future-known ones only, and PatchTST and DLinear accept none. Run iTransformer and PatchTST through Time-Series-Library (`--features MS`) instead, and state the input each baseline saw.
+Control: **iTransformer with identity embeddings** (`itransformer_id`). The published iTransformer and TimeXer build each variable's token from its values alone, so they cannot tell exogenous variables apart (a test checks this: permuting the columns leaves their output unchanged). On the synthetic data, where columns are shuffled and identically distributed, that limits them to about naive accuracy, and a learned per-variable embedding closes most of the gap to ridge. The image gives each variable a fixed position, which also identifies it, so report this control: it separates "knows which variable is which" from "knows which variables are similar". Per-window normalisation (on by default in both, as published) also discards the level of each exogenous variable; try `use_norm=False` where levels carry the signal.
+
+Why ported rather than called from a library (checked in source): in neuralforecast only TSMixerx, TimeXer, TFT, NHITS, NBEATSx and TiDE accept historical exogenous variables (iTransformer, TimesNet and Informer accept future-known ones only; PatchTST and DLinear none), and Time-Series-Library is a script runner with its own data loaders and splits. Porting keeps every model on the same windows. `results_table` states which baselines saw the exogenous variables.
 
 - [ ] Optional context only: zero-shot foundation model with covariates (Chronos-2 or TabPFN-TS). Frame it as context, not a head-to-head claim.
 
@@ -242,6 +251,19 @@ prepared.encoder.static_channels().shape   # (mask, coord_x, coord_y)
 
 shuffled = prepared.encoder.with_shuffled_layout(seed=1)    # P0 control: same pixels, random placement
 ```
+
+Baselines on the same windows (`pip install -e ".[benchmarks]"` for torch and LightGBM):
+
+```python
+from spatio_image_encoder.benchmarks import default_baselines, evaluate, make_benchmark_data, results_table, run_benchmark
+
+data = make_benchmark_data(prepared)                      # same anchors as prepared.windows
+rows = run_benchmark(default_baselines(), data, seeds=range(5))
+print(results_table(rows, part="test", scale="scaled"))
+rows += [dict(model="image", seed=0, uses_exog=True, **r) for r in evaluate(image_pred, data, "test")]
+```
+
+`image_pred` is your image model's scaled predictions on `prepared.windows["test"]`, shape (windows, horizons, targets), in window order.
 
 For PyTorch (`pip install -e ".[torch]"`): `from spatio_image_encoder.torch_data import TorchFrameWindows`, then wrap a part with `TorchFrameWindows(prepared.windows["train"])`.
 
