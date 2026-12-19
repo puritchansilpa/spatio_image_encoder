@@ -35,6 +35,7 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     windows.py              chronological split, forecasting windows (frames, target history, targets)
     pipeline.py             prepare_data: split, leakage check, fit on train, encode, window; shuffled_layout control
     synthetic.py            synthetic data with known structure: clusters, moving front (P0 go/no-go)
+    tuning.py               hyperparameter search (Optuna) for every model, encoder settings included
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
     benchmarks/             baselines scored on exactly the image model's windows
@@ -51,6 +52,7 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
 tests/                      pytest suite (causality, train-only fitting, layout, windows, leakage)
 notebooks/kaggle_baselines.ipynb      baselines on a Kaggle GPU
 notebooks/kaggle_image_models.ipynb   the three backbones + shuffled-layout control on a Kaggle GPU
+notebooks/kaggle_tuning.ipynb         staged, resumable tuning of every model, then the final run
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
@@ -307,6 +309,44 @@ print(results_table(rows, part="test", scale="scaled", horizon=6))
 ```
 
 `data_x` is the raw exogenous matrix that `prepared` was built from (`run_layout_control` re-encodes it with a shuffled layout and keeps every window). On Kaggle use `notebooks/kaggle_image_models.ipynb`.
+
+### Tuning
+
+`spatio_image_encoder.tuning` (`pip install -e ".[tuning]"`) runs the same search for every model on the validation windows; only the final step reads test. On Kaggle use `notebooks/kaggle_tuning.ipynb`, which runs these stages in order and resumes across sessions from `tuning.db`.
+
+1. **Layout, no model.** `tune_layout` picks perplexity and grid size from training rows; `candidate_resolutions` keeps the 2 smallest near-best grids.
+2. **Search.** `tune(name, problem, n_trials)`: Optuna TPE on validation MSE (scaled, mean over horizons), at most 30 epochs per trial, Hyperband stopping poor trials after 3–9 epochs. Image models also search grid size, channel set and splat, but only the cheapest one (SimVP) does; the others get `fixed=encoder_params(...)`.
+3. **Choose.** `rerun_top` re-runs the top trials with a few seeds; the best mean wins, and ties within one seed-std go to the smaller model.
+4. **Final.** `run_final` trains each choice with more seeds and the full budget (100 epochs, patience 10) and scores test, once.
+
+The shuffled-layout control must not reuse the similarity layout's winner, which would favour the similarity layout. Cheapest fair option: `rerun_top(study, problem, layout="shuffled")` lets it pick the best of the same top trials on its own frames. Stricter: its own search, `tune(..., layout="shuffled")`. `itransformer_id` and `tau` reuse their parent's choice (`reuse`); say so in the paper.
+
+```python
+from spatio_image_encoder.tuning import TuningProblem, candidate_resolutions, encoder_params, rerun_top, run_final, top_trials, tune
+
+problem = TuningProblem(data_x, data_y, spec, split, layout_tuning.config, resolutions=candidate_resolutions(layout_tuning))
+simvp = tune("simvp", problem, n_trials=40, storage="sqlite:///tuning.db")
+fixed = encoder_params(top_trials(simvp, 1)[0].params)
+convlstm = tune("convlstm", problem, n_trials=20, fixed=fixed, storage="sqlite:///tuning.db")
+selections = [rerun_top(s, problem, k=2, seeds=(0, 1)) for s in (simvp, convlstm)]
+selections += [rerun_top(s, problem, k=2, seeds=(0, 1), layout="shuffled") for s in (simvp, convlstm)]
+rows = run_final(selections, problem, seeds=range(5))       # reads test: once
+```
+
+**Keeping GPU time down.** All neural models train in float16 mixed precision on CUDA (`TrainConfig(precision="auto")`; `"bf16"` on Ampere or newer, `"fp32"` to turn it off), with fused attention kernels, cuDNN autotuning and the data kept on the GPU. That speeds up the convolutional models most on a T4; a P100 has no tensor cores and gains less. The number of training runs matters more than the speed of each one:
+
+| Plan | Image-model search trials |
+|---|---|
+| Naive: every model and the shuffled control searched separately, 40 trials each | ~280 (4 backbones x 40 x 2 layouts), each a full 30-epoch run |
+| Default notebook plan (below) | ~85 image trials, about a third of a trial each after pruning |
+
+- Search the encoder settings once (SimVP) and fix them for ConvLSTM and PredFormer.
+- Shuffled control by re-running the top trials (`SHUFFLED = "rerun"`), not a second search.
+- Re-run the top 2 with 2 seeds; 3 final seeds, 5 only for the headline table.
+- Small spaces get small budgets: ridge 3 trials (its penalty is chosen inside `fit`), PatchTST 15 (target only).
+- Controls are not tuned (`itransformer_id`, `tau`), and seasonal naive has nothing to tune.
+- Tune on one dataset (the real one) and reuse its choices on the synthetic sets, saying so in the paper.
+- Drop to one candidate grid size (`candidate_resolutions(..., k=1)`) to remove a search dimension.
 
 For your own PyTorch loop (`pip install -e ".[torch]"`): `from spatio_image_encoder.torch_data import TorchFrameWindows`, then wrap a part with `TorchFrameWindows(prepared.windows["train"])`.
 

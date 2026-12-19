@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -22,6 +23,11 @@ class TrainConfig:
     Use the same values for the image backbones. Training stops when the
     validation MSE has not improved for ``patience`` epochs, and the best
     epoch's weights are kept.
+
+    ``precision``: ``"auto"`` (default) trains in float16 mixed precision
+    with loss scaling on CUDA and float32 on CPU; ``"bf16"`` uses bfloat16
+    (Ampere or newer; not T4 or P100); ``"fp32"`` turns mixed precision off.
+    Weights, the loss and the reported MSE stay float32 either way.
     """
 
     epochs: int = 100
@@ -32,11 +38,32 @@ class TrainConfig:
     grad_clip: float | None = 5.0
     device: str | None = None
     max_train_batches: int | None = None  # cap per epoch, for smoke tests
+    precision: str = "auto"
+    eval_batch_size: int | None = None  # default 4 x batch_size (no gradients kept)
+
+    def __post_init__(self) -> None:
+        if self.precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {PRECISIONS}")
 
     def resolved_device(self) -> torch.device:
         if self.device is not None:
             return torch.device(self.device)
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def autocast_dtype(self, device: torch.device) -> torch.dtype | None:
+        """The mixed-precision dtype on ``device``, or ``None`` for float32."""
+        if self.precision == "fp32" or device.type != "cuda":
+            return None
+        if self.precision == "bf16":
+            return torch.bfloat16
+        return torch.float16
+
+    @property
+    def resolved_eval_batch_size(self) -> int:
+        return self.eval_batch_size or 4 * self.batch_size
+
+
+PRECISIONS = ("auto", "fp16", "bf16", "fp32")
 
 
 @dataclass
@@ -107,6 +134,10 @@ class TorchForecaster(Forecaster):
         train: Shared optimisation settings.
         seed: Seeds initialisation and batch order.
         **model_kwargs: Architecture hyperparameters.
+
+    Set ``epoch_callback`` to a function ``(epoch, val_mse) -> None`` to see
+    every epoch's validation MSE; hyperparameter search uses it to stop poor
+    trials early (an exception raised there ends ``fit``).
     """
 
     def __init__(self, model_cls: type[nn.Module], train: TrainConfig | None = None, seed: int = 0, **model_kwargs) -> None:
@@ -116,6 +147,7 @@ class TorchForecaster(Forecaster):
         self.model_kwargs = model_kwargs
         self.uses_exog = getattr(model_cls, "uses_exog", True)
         self.inputs = tuple(getattr(model_cls, "inputs", ("x", "y_hist")))
+        self.epoch_callback: Callable[[int, float], None] | None = None
         self.model_: nn.Module | None = None
         self.history_: TrainHistory | None = None
 
@@ -129,6 +161,10 @@ class TorchForecaster(Forecaster):
         cfg = self.train_config
         seed_everything(self.seed)
         device = cfg.resolved_device()
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = True  # fixed input shapes: let cuDNN pick the fastest kernels
+        amp_dtype = cfg.autocast_dtype(device)
+        scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
         model = self.model_cls.from_data(data, **self.model_kwargs).to(device)
         optimiser = torch.optim.Adam(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         loss_fn = nn.MSELoss()
@@ -144,17 +180,23 @@ class TorchForecaster(Forecaster):
             for i, (inputs, target) in enumerate(batcher.batches("train", cfg.batch_size, True, generator)):
                 if cfg.max_train_batches is not None and i >= cfg.max_train_batches:
                     break
-                optimiser.zero_grad()
-                loss = loss_fn(model(*inputs), target)
-                loss.backward()
+                optimiser.zero_grad(set_to_none=True)
+                with self._autocast(device, amp_dtype):
+                    out = model(*inputs)
+                loss = loss_fn(out.float(), target)
+                scaler.scale(loss).backward()
                 if cfg.grad_clip is not None:
+                    scaler.unscale_(optimiser)
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                optimiser.step()
-                losses.append(loss.item())
-            history.train_loss.append(float(np.mean(losses)) if losses else float("nan"))
+                scaler.step(optimiser)
+                scaler.update()
+                losses.append(loss.detach())
+            history.train_loss.append(float(torch.stack(losses).mean()) if losses else float("nan"))
 
             val = self._mse(model, batcher, "val") if len(data.ends["val"]) else history.train_loss[-1]
             history.val_loss.append(val)
+            if self.epoch_callback is not None:
+                self.epoch_callback(epoch, val)
             if val < best_val:
                 best_val, best_state, stale = val, copy.deepcopy(model.state_dict()), 0
                 history.best_epoch = epoch
@@ -175,12 +217,17 @@ class TorchForecaster(Forecaster):
         device = next(self.model_.parameters()).device
         return self._predict(self.model_, _Batcher(data, device, self.inputs), part)
 
+    @staticmethod
+    def _autocast(device: torch.device, dtype: torch.dtype | None):
+        return torch.autocast(device_type=device.type, dtype=dtype, enabled=dtype is not None)
+
     def _predict(self, model: nn.Module, batcher: _Batcher, part: str) -> np.ndarray:
         model.eval()
+        amp_dtype = self.train_config.autocast_dtype(batcher.device)
         outs = []
-        with torch.no_grad():
-            for inputs, _ in batcher.batches(part, self.train_config.batch_size, False):
-                outs.append(model(*inputs).cpu().numpy())
+        with torch.inference_mode(), self._autocast(batcher.device, amp_dtype):
+            for inputs, _ in batcher.batches(part, self.train_config.resolved_eval_batch_size, False):
+                outs.append(model(*inputs).float().cpu().numpy())
         if not outs:
             return np.zeros((0, batcher.data.n_horizons, batcher.data.n_targets))
         return np.concatenate(outs).astype(np.float64)

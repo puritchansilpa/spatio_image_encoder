@@ -25,9 +25,12 @@ class FullAttention(nn.Module):
     def forward(self, queries: torch.Tensor, keys: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
         _, _, _, e = queries.shape
         scale = self.scale or 1.0 / math.sqrt(e)
-        scores = torch.einsum("blhe,bshe->bhls", queries, keys)
-        attn = self.dropout(torch.softmax(scale * scores, dim=-1))
-        return torch.einsum("bhls,bshd->blhd", attn, values).contiguous()
+        # fused kernel, same as dropout(softmax(scale * q k^T)) v; inputs are (B, L, H, E)
+        out = F.scaled_dot_product_attention(
+            queries.transpose(1, 2), keys.transpose(1, 2), values.transpose(1, 2),
+            dropout_p=self.dropout.p if self.training else 0.0, scale=scale,
+        )
+        return out.transpose(1, 2).contiguous()
 
 
 class AttentionLayer(nn.Module):

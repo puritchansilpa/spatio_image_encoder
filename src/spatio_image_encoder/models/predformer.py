@@ -18,6 +18,7 @@ patch tokens go to the shared forecast head), and no ``einops``/``timm``.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from ..benchmarks.data import BenchmarkData
@@ -36,8 +37,8 @@ class Attention(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, n, _ = x.shape
         q, k, v = (t.view(b, n, self.heads, -1).transpose(1, 2) for t in self.to_qkv(x).chunk(3, dim=-1))
-        attn = (q @ k.transpose(-1, -2) * self.scale).softmax(dim=-1)
-        out = (attn @ v).transpose(1, 2).reshape(b, n, -1)
+        out = F.scaled_dot_product_attention(q, k, v, scale=self.scale)  # fused kernel; softmax(q k^T * scale) v
+        out = out.transpose(1, 2).reshape(b, n, -1)
         return self.to_out(out)
 
 
