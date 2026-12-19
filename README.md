@@ -337,7 +337,7 @@ rows = run_final(selections, problem, seeds=range(5))       # reads test: once
 
 | Plan | Image-model search trials |
 |---|---|
-| Naive: every model and the shuffled control searched separately, 40 trials each | ~280 (4 backbones x 40 x 2 layouts), each a full 30-epoch run |
+| Naive: every model and the shuffled control searched separately, 40 trials each | 320 (4 backbones x 40 trials x 2 layouts), each a full 30-epoch run |
 | Default notebook plan (below) | ~85 image trials, about a third of a trial each after pruning |
 
 - Search the encoder settings once (SimVP) and fix them for ConvLSTM and PredFormer.
