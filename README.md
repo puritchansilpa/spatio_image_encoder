@@ -36,6 +36,8 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     pipeline.py             prepare_data: split, leakage check, fit on train, encode, window; shuffled_layout control
     synthetic.py            synthetic data with known structure: clusters, moving front (P0 go/no-go)
     tuning.py               hyperparameter search (Optuna) for every model, encoder settings included
+    datasets.py             load_wind: the wind farm CSV split into exogenous variables and total-power target
+    experiment.py           run_experiment: every baseline and every seed of the backbones, resumable; CLI
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
     benchmarks/             baselines scored on exactly the image model's windows
@@ -53,6 +55,7 @@ tests/                      pytest suite (causality, train-only fitting, layout,
 notebooks/kaggle_baselines.ipynb      baselines on a Kaggle GPU
 notebooks/kaggle_image_models.ipynb   the three backbones + shuffled-layout control on a Kaggle GPU
 notebooks/kaggle_tuning.ipynb         staged, resumable tuning of every model, then the final run
+notebooks/kaggle_wind_benchmark.ipynb wind farm: all baselines + all seeds of the 3 backbones + layout control
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
@@ -188,7 +191,7 @@ Aim for 3 to 4. A negative result on a boundary dataset makes the paper more cre
 |---|---|---|
 | Controlled | **Synthetic clusters** (`make_clustered_exogenous`) | 200 variables in 8 correlated clusters, 8,000 steps. The target follows three clusters with leads 1, 6 and 24 steps (the 6-step one through a wind-power-like curve) plus its own AR noise; columns differ in noise level and texture. Tests whether the layout groups clusters and whether models find the right variables per horizon. Even with the true cluster signals the 24-step gain is small (raise `weights` for the 24-step cluster to change that). |
 | Controlled | **Synthetic moving front** (`make_moving_front`) | 200 sensors on a field crossed by a disturbance (frozen turbulence); the target is at the downstream edge, so each sensor leads it by its distance upwind and only sensors in the target's lane matter. Relevance depends on position, as on a wind farm; true coordinates are returned for the `given` layout and for comparing a learned layout with geography. Exogenous sensors cut ridge's 24-step error by about 60%. |
-| Real, spatial | **NREL wind** (already in repo) | 200 turbines + masts. Check whether turbine coordinates are in the data; if yes, this gives the layout-vs-geography figure. Needs the endogenous/exogenous split in section 2. SDWPF (KDD Cup 2022) is an alternative if coordinates are missing. |
+| Real, spatial | **Wind farm** (`load_wind`, private Kaggle dataset `wind-spatio-temporal-dataset-filled`) | Hourly, 200 turbines (power and wind speed) + met masts (speed, direction). Target = total farm power; image = turbine and mast wind speeds and mast direction as sin/cos (`exog="speed"`), so the endogenous/exogenous split of section 2 holds and the leakage check passes. `exog="speed+power"` adds each turbine's power (the target is their sum: report as a separate setting; the leakage check is off for it). No turbine coordinates in the file, so the layout-vs-geography figure needs them from the source; SDWPF (KDD Cup 2022) has coordinates if not. |
 | Real, sensors | **UCI Appliances energy** | Indoor room sensors plus weather, small and quick. Only ~27 variables, so the layout benefit may be modest; check with a cheap run first. |
 | Boundary | **Electricity** (already in repo) | Series are mostly self-similar with no true exogenous structure, so expect little or no gain. Keep it as the honest negative case. UCI Air Quality is a second boundary option. |
 
@@ -309,6 +312,27 @@ print(results_table(rows, part="test", scale="scaled", horizon=6))
 ```
 
 `data_x` is the raw exogenous matrix that `prepared` was built from (`run_layout_control` re-encodes it with a shuffled layout and keeps every window). On Kaggle use `notebooks/kaggle_image_models.ipynb`.
+
+### Wind farm benchmark
+
+`notebooks/kaggle_wind_benchmark.ipynb` (or the command line below) trains every baseline, every seed of ConvLSTM, SimVP and PredFormer, and the shuffled-layout control on the wind data, and prints per-horizon tables and the paired layout-control table. Each run is appended to `results.csv` when it finishes, so a session that hits Kaggle's limit resumes where it stopped (`max_hours` stops before a run that would not finish); `experiment.json` records the data hash, split, windows and encoder, and a mismatch is refused rather than mixed in.
+
+```python
+from spatio_image_encoder.datasets import load_wind
+from spatio_image_encoder.experiment import default_jobs, layout_control_table, run_experiment
+from spatio_image_encoder.tuning import TuningProblem
+
+wind = load_wind()                                          # finds the CSV under /kaggle/input
+problem = TuningProblem(wind.x, wind.y, spec, split, encoder_config, check_leakage=wind.check_leakage)
+rows = run_experiment(problem, "/kaggle/working/wind_speed", default_jobs(TrainConfig()), seeds=range(5), max_hours=11)
+print(layout_control_table(rows))                           # similarity vs shuffled, paired by seed
+```
+
+```bash
+python -m spatio_image_encoder.experiment --dataset wind --out /kaggle/working/wind_speed --seeds 5 --max-hours 11
+```
+
+Pass `--selections selections.json` (or `default_jobs(..., selections=...)`) to use the tuned configurations. All other notebooks also take `DATASET = "wind"`.
 
 ### Tuning
 

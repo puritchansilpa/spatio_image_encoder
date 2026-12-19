@@ -1,6 +1,7 @@
 """Encode many exogenous time series as a sequence of images laid out by similarity."""
 
 from .config import ChannelConfig, EncoderConfig, LayoutConfig, RenderConfig
+from .datasets import WindDataset, find_wind_csv, load_wind
 from .derivatives import causal_forward_fill, causal_savgol
 from .encoder import SpatialTimeSeriesEncoder
 from .layout import Layout, fit_layout
@@ -34,13 +35,16 @@ __all__ = [
     "SpatialTimeSeriesEncoder",
     "SyntheticSeries",
     "TargetLeakageError",
+    "WindDataset",
     "WindowSpec",
     "build_raster",
     "causal_forward_fill",
     "causal_savgol",
     "check_target_not_in_exog",
+    "find_wind_csv",
     "fit_layout",
     "layout_quality",
+    "load_wind",
     "make_clustered_exogenous",
     "make_moving_front",
     "power_curve",

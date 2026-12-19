@@ -114,6 +114,7 @@ class TuningProblem:
         resolutions: Grid sizes the image models may choose from; default
             the base resolution only. See ``candidate_resolutions``.
         coordinates: For layout method ``given``.
+        check_leakage: Passed to ``prepare_data`` (see ``load_wind``).
         cache_size: Encoded datasets kept in memory (each is
             time x channels x H x W float32).
     """
@@ -127,6 +128,7 @@ class TuningProblem:
         encoder: EncoderConfig | None = None,
         resolutions: Sequence[Sequence[int]] | None = None,
         coordinates: np.ndarray | None = None,
+        check_leakage: bool = True,
         cache_size: int = 4,
     ) -> None:
         self.x_exog = np.asarray(x_exog, dtype=np.float64)
@@ -138,6 +140,7 @@ class TuningProblem:
             (int(r[0]), int(r[1])) for r in (resolutions or [self.encoder.render.resolution])
         )
         self.coordinates = coordinates
+        self.check_leakage = check_leakage
         self.cache_size = cache_size
         self._cache: OrderedDict[tuple, tuple[PreparedData, BenchmarkData]] = OrderedDict()
 
@@ -167,7 +170,8 @@ class TuningProblem:
             prepared = shuffled_layout(base, self.x_exog, seed=shuffle_seed)
         else:
             encoder = SpatialTimeSeriesEncoder(config)
-            prepared = prepare_data(self.x_exog, self.y, encoder, self.spec, self.split, coordinates=self.coordinates)
+            prepared = prepare_data(self.x_exog, self.y, encoder, self.spec, self.split, coordinates=self.coordinates,
+                                    check_leakage=self.check_leakage)
         entry = (prepared, make_benchmark_data(prepared))
         self._cache[key] = entry
         while len(self._cache) > self.cache_size:
