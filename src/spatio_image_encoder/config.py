@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-LAYOUT_METHODS = ("tsne", "umap", "kpca", "pca", "random", "given")
+LAYOUT_METHODS = ("tsne", "umap", "kpca", "pca", "random", "grid", "given")
 COLLISION_MODES = ("resolve", "allow")
 SPLAT_MODES = ("point", "disk", "gaussian")
 SIZE_STRATEGIES = ("uniform", "volatility", "cross_correlation", "fft")
@@ -24,7 +24,9 @@ class LayoutConfig:
     Attributes:
         method: ``tsne``, ``umap``, ``kpca`` or ``pca`` embed the variables
             (columns) by similarity, as in DeepInsight. ``random`` places them
-            uniformly at random. ``given`` uses coordinates supplied to
+            uniformly at random. ``grid`` places them on a regular grid in
+            column order, ignoring similarity (the "reshape the vector into
+            an image" ablation). ``given`` uses coordinates supplied to
             ``fit`` (for example turbine positions).
         metric: Distance between variables for ``tsne`` and ``umap``. Any
             metric scikit-learn accepts, such as ``correlation`` or ``cosine``,

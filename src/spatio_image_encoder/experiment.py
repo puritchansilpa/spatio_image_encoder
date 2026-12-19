@@ -24,6 +24,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -166,6 +167,11 @@ def _describe(problem: TuningProblem) -> dict:
 # ------------------------------------------------------------------ running
 
 
+def _safe(label: str) -> str:
+    """A file name for a job label (``simvp@layout:grid`` -> ``simvp@layout-grid``)."""
+    return re.sub(r"[^A-Za-z0-9_.+@=-]", "-", label)
+
+
 def run_experiment(
     problem: TuningProblem,
     out_dir: str | Path,
@@ -245,7 +251,7 @@ def run_experiment(
             n_parameters = None
         meta = {
             "dataset": dataset, "model": job.label, "layout": job.layout, "seed": seed,
-            "uses_exog": model.uses_exog, "n_parameters": n_parameters, "fit_seconds": round(seconds, 2),
+            "uses_exog": model.uses_exog and job.encoder.get("enc.exog", "on") != "off", "n_parameters": n_parameters, "fit_seconds": round(seconds, 2),
             "best_epoch": None if history is None else history.best_epoch,
         }
         rows, preds = [], {}
@@ -256,7 +262,7 @@ def run_experiment(
         _append(results_path, rows)
         if save_predictions:
             np.savez_compressed(
-                out / "predictions" / f"{job.label}__seed{seed}.npz",
+                out / "predictions" / f"{_safe(job.label)}__seed{seed}.npz",
                 **{f"pred_{p}": v for p, v in preds.items()}, **{f"ends_{p}": data.ends[p] for p in parts},
             )
         durations.setdefault(job.label, []).append(seconds)
@@ -355,6 +361,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--patience", type=int, default=10)
     p.add_argument("--max-hours", type=float)
     p.add_argument("--order", choices=("seed", "model"), default="seed")
+    p.add_argument("--ablation", help="run ablations instead of the benchmark: 'all' or groups from "
+                                      "layout,size,channels,static,exog")
+    p.add_argument("--ablation-names", help="exact ablations, e.g. layout:grid,exog:off (the reference always runs)")
+    p.add_argument("--backbones", default="simvp", help="backbones for --ablation, comma list")
     args = p.parse_args(argv)
 
     from .benchmarks.nn.training import TrainConfig
@@ -378,6 +388,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         selections = load_selections(args.selections)
     train = TrainConfig(epochs=args.epochs, patience=args.patience)
+    if args.ablation or args.ablation_names:
+        _run_ablation(args, problem, encoder, train, selections, spec)
+        return
     jobs = default_jobs(train, baselines=not args.no_baselines, shuffled=not args.no_shuffled, selections=selections)
     if args.models != "all":
         wanted = set(args.models.split(","))
@@ -391,6 +404,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     for h in spec.horizons:
         print(f"\nhorizon {h}\n" + results_table(rows, part="test", scale="scaled", horizon=h))
     print("\nlayout control (test, scaled, all horizons)\n" + layout_control_table(rows))
+
+
+def _run_ablation(args, problem, encoder, train, selections, spec) -> None:
+    from .ablation import GROUPS, ablation_jobs, ablation_plan, ablation_table
+
+    groups = GROUPS if args.ablation in (None, "all") else tuple(args.ablation.split(","))
+    names = args.ablation_names.split(",") if args.ablation_names else None
+    plan = ablation_plan(encoder, problem.n_exog, groups=groups, names=names)
+    print(plan.summary())
+    backbones = tuple(args.backbones.split(","))
+    params = {s.model: s.params for s in selections or [] if s.layout == "similarity"}
+    jobs = ablation_jobs(plan, backbones, train, model_params=params)
+    rows = run_experiment(problem, args.out, jobs, seeds=range(args.seeds), order=args.order,
+                          max_hours=args.max_hours, dataset=args.dataset)
+    for backbone in backbones:
+        print(f"\n{backbone} (test, scaled, all horizons)\n" + ablation_table(rows, backbone))
+        for h in spec.horizons:
+            print(f"\nhorizon {h}\n" + ablation_table(rows, backbone, horizon=h))
 
 
 if __name__ == "__main__":

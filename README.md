@@ -38,6 +38,7 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     tuning.py               hyperparameter search (Optuna) for every model, encoder settings included
     datasets.py             load_wind, load_appliances, load_air_quality: cleaned real datasets (no scaling)
     experiment.py           run_experiment: every baseline and every seed of the backbones, resumable; CLI
+    ablation.py             one-change-at-a-time ablations of the representation, paired table
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
     benchmarks/             baselines scored on exactly the image model's windows
@@ -56,6 +57,7 @@ notebooks/kaggle_baselines.ipynb      baselines on a Kaggle GPU
 notebooks/kaggle_image_models.ipynb   the three backbones + shuffled-layout control on a Kaggle GPU
 notebooks/kaggle_tuning.ipynb         staged, resumable tuning of every model, then the final run
 notebooks/kaggle_benchmark.ipynb      real data (wind, appliances, air quality): all baselines + all seeds of the 3 backbones + layout control
+notebooks/kaggle_ablation.ipynb       ablations: layout, splat size, channels, static channels, exogenous on/off
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
@@ -143,7 +145,7 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 **P2, history-length sweep (this is what makes "short history" a result)**
 - Train on 100%, 30%, 10%, 3% of history. Plot each model's error against history length. The expected story is that the layout's benefit grows as history shrinks, or it does not, and the plot says which.
 
-**P3, ablations**
+**P3, ablations** (`ablation.py`, `notebooks/kaggle_ablation.ipynb`; see "Ablations" in section 10)
 - Layout method: DeepInsight (t-SNE, UMAP, PaCMAP), PCA, correlation-based, random.
 - Differential channels on/off; single pixel vs disk vs Gaussian splat; static attribute channels (`variance`, `target_corr`) on/off.
 - Grid resolution and collision rate (`Layout.collision_report()`; `collisions="allow"` vs `"resolve"`).
@@ -334,6 +336,34 @@ python -m spatio_image_encoder.experiment --dataset wind --out /kaggle/working/w
 ```
 
 Use `--dataset appliances` (`--freq 1h` for hourly) or `--dataset air_quality` (`--target NO2(GT)`, `--exog sensors`) for the UCI sets, and `load_dataset(name)` in Python. Pass `--selections selections.json` (or `default_jobs(..., selections=...)`) to use the tuned configurations. All other notebooks also take these three `DATASET` names.
+
+### Ablations
+
+`spatio_image_encoder.ablation` changes one element of the reference encoder at a time. The backbone, training, windows and seeds stay fixed, so the paired difference against `full` is that element's effect. Ablations that equal the reference are left out, and so are ablations that do not fit on the grid; `ablation_plan(...).summary()` lists both.
+
+| Group | Ablations | Tests |
+|---|---|---|
+| `layout` | `shuffled`, `random`, `grid`, `pca`, `tsne`, `umap` (if installed) | similarity placement; `shuffled` keeps the same pixels; `grid` is the plain "reshape the vector" image |
+| `size` | `point`, `disk-uniform`, `disk-volatility`, `disk-cross_correlation`, `disk-fft`, `gaussian-0.5`, `gaussian-1.0` | how large each variable is drawn, and whether sizing by a property helps |
+| `channels` | `value`, `value+velocity`, `value+velocity+acceleration` | the causal derivative channels |
+| `static` | `none`, `mask`, `default` (mask + coordinates), `all` (+ variance, target correlation) | the static channels |
+| `exog` | `off` | the exogenous variables at all: blank frames, so the model forecasts from the target history only (the history branch of the forecast head is unchanged) |
+
+With the default reference (t-SNE, points, three dynamic channels, mask and coordinates), 17 configurations run (18 if `umap-learn` is installed). With SimVP and 3 seeds that is 51 runs. `--ablation layout,exog` runs only the two most important groups (6 configurations, 18 runs).
+
+```bash
+python -m spatio_image_encoder.experiment --dataset wind --out /kaggle/working/ablation_wind --seeds 3 --ablation all --backbones simvp --max-hours 11
+```
+
+```python
+from spatio_image_encoder.ablation import ablation_jobs, ablation_plan, ablation_table
+
+plan = ablation_plan(encoder_config, problem.n_exog)               # or groups=("layout", "exog"), names=[...]
+rows = run_experiment(problem, out, ablation_jobs(plan, ("simvp",), TrainConfig()), seeds=range(3))
+print(ablation_table(rows, "simvp"))                               # Δ vs full > 0: the element was helping
+```
+
+Labels are `<backbone>@<ablation>` (for example `simvp@layout:grid`). Pass tuned backbone settings with `ablation_jobs(..., model_params={"simvp": selection.params})` or `--selections`; their `enc.*` entries are ignored, so every ablation starts from the same encoder. Results go to a separate folder from the benchmark.
 
 ### Tuning
 

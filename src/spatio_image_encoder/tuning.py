@@ -69,6 +69,25 @@ SPLATS: dict[str, tuple[str, float]] = {
     "gaussian-1.0": ("gaussian", 1.0),
 }
 
+#: Variable sizes for ablations (``enc.size``): render settings per name.
+SIZES: dict[str, dict] = {
+    "point": {"splat": "point"},
+    "disk-uniform": {"splat": "disk", "size_strategy": "uniform"},
+    "disk-volatility": {"splat": "disk", "size_strategy": "volatility"},
+    "disk-cross_correlation": {"splat": "disk", "size_strategy": "cross_correlation"},
+    "disk-fft": {"splat": "disk", "size_strategy": "fft"},
+    "gaussian-0.5": {"splat": "gaussian", "gaussian_sigma": 0.5},
+    "gaussian-1.0": {"splat": "gaussian", "gaussian_sigma": 1.0},
+}
+
+#: Static channel sets for ablations (``enc.static``).
+STATIC_SETS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "mask": ("mask",),
+    "default": ("mask", "coord_x", "coord_y"),
+    "all": ("mask", "coord_x", "coord_y", "variance", "target_corr"),
+}
+
 #: Exogenous lag sets for the lag-feature models.
 LAG_SETS: dict[str, tuple[int, ...]] = {
     "default": tuple(DEFAULT_EXOG_LAGS),
@@ -90,8 +109,20 @@ def parse_resolution(key: str) -> tuple[int, int]:
 
 
 def encoder_config(base: EncoderConfig, params: Mapping[str, Any]) -> EncoderConfig:
-    """``base`` with the ``enc.*`` entries of ``params`` applied."""
-    render, channels = base.render, base.channels
+    """``base`` with the ``enc.*`` entries of ``params`` applied.
+
+    Keys: ``enc.resolution`` ("32x32"), ``enc.splat`` (``SPLATS``),
+    ``enc.size`` (``SIZES``), ``enc.channels`` (``CHANNEL_SETS``),
+    ``enc.static`` (``STATIC_SETS``) and ``enc.layout`` (a layout method).
+    ``enc.exog`` does not change the encoder; ``TuningProblem.data`` reads it.
+    """
+    render, channels, layout = base.render, base.channels, base.layout
+    if "enc.layout" in params:
+        layout = replace(layout, method=params["enc.layout"])
+    if "enc.size" in params:
+        render = replace(render, **SIZES[params["enc.size"]])
+    if "enc.static" in params:
+        channels = replace(channels, static=STATIC_SETS[params["enc.static"]])
     if "enc.resolution" in params:
         render = replace(render, resolution=parse_resolution(params["enc.resolution"]))
     if "enc.splat" in params:
@@ -99,7 +130,7 @@ def encoder_config(base: EncoderConfig, params: Mapping[str, Any]) -> EncoderCon
         render = replace(render, splat=splat, gaussian_sigma=sigma)
     if "enc.channels" in params:
         channels = replace(channels, dynamic=CHANNEL_SETS[params["enc.channels"]])
-    return replace(base, render=render, channels=channels)
+    return replace(base, layout=layout, render=render, channels=channels)
 
 
 class TuningProblem:
@@ -161,18 +192,24 @@ class TuningProblem:
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {LAYOUTS}")
         config = encoder_config(self.encoder, params)
-        key = (repr(config), layout, shuffle_seed if layout == "shuffled" else None)
+        blank = params.get("enc.exog", "on") == "off"
+        key = (repr(config), layout, shuffle_seed if layout == "shuffled" else None, blank)
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        if layout == "shuffled":
+        if blank:
+            # exogenous ablation: identical model and windows, frames carry no information
+            prepared, data = self._get({k: v for k, v in params.items() if k != "enc.exog"}, layout, shuffle_seed)
+            entry = (prepared, replace(data, frames=np.zeros_like(data.frames)))
+        elif layout == "shuffled":
             base = self._get(params, "similarity", shuffle_seed)[0]
             prepared = shuffled_layout(base, self.x_exog, seed=shuffle_seed)
         else:
             encoder = SpatialTimeSeriesEncoder(config)
             prepared = prepare_data(self.x_exog, self.y, encoder, self.spec, self.split, coordinates=self.coordinates,
                                     check_leakage=self.check_leakage)
-        entry = (prepared, make_benchmark_data(prepared))
+        if not blank:
+            entry = (prepared, make_benchmark_data(prepared))
         self._cache[key] = entry
         while len(self._cache) > self.cache_size:
             self._cache.popitem(last=False)

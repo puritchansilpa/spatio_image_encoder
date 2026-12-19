@@ -86,7 +86,9 @@ def fit_layout(
             shape (n_variables, 2), in any units.
     """
     raw = embed_variables(z_train, config, coordinates)
-    if config.rotate:
+    if config.method == "grid":
+        raw = regular_grid(raw.shape[0], resolution)  # match the image's aspect; never rotated
+    elif config.rotate:
         raw = align_to_axes(raw)
     positions = scale_to_grid(raw, resolution, margin)
     rounded = np.rint(positions).astype(np.int64)
@@ -119,6 +121,8 @@ def embed_variables(
 
     if method == "random":
         return np.random.default_rng(config.seed).uniform(size=(n_variables, 2))
+    if method == "grid":
+        return regular_grid(n_variables)
 
     if n_variables < 3:
         raise ValueError(f"method {method!r} needs at least 3 variables")
@@ -200,6 +204,21 @@ def align_to_axes(points: np.ndarray) -> np.ndarray:
         if area < best_area - 1e-12:
             best_angle, best_area = angle, area
     return points @ _rotation(-best_angle).T
+
+
+def regular_grid(n_variables: int, resolution: tuple[int, int] = (1, 1)) -> np.ndarray:
+    """(row, col) of variable i on an evenly filled grid, row-major in column order.
+
+    The grid has about the image's aspect ratio, so after scaling the
+    variables are evenly spaced and neighbours in the input order are
+    neighbours in the image.
+    """
+    height, width = resolution
+    cols = max(1, int(np.ceil(np.sqrt(n_variables * width / height))))
+    rows = int(np.ceil(n_variables / cols))
+    i = np.arange(n_variables)
+    del rows  # the first row is full, so the column extent is 0..cols-1 even if the last row is short
+    return np.column_stack([i // cols, i % cols]).astype(np.float64)
 
 
 def scale_to_grid(points: np.ndarray, resolution: tuple[int, int], margin: int = 0) -> np.ndarray:
