@@ -310,13 +310,21 @@ def layout_control_table(rows: Sequence[dict], part: str = "test", scale: str = 
 # --------------------------------------------------------------------- CLI
 
 
-def _load(args) -> tuple[np.ndarray, np.ndarray, bool]:
-    if args.dataset == "wind":
-        from .datasets import load_wind
+REAL_DATASETS = ("wind", "appliances", "air_quality")
 
-        wind = load_wind(args.csv, exog=args.exog)
-        print(wind.summary())
-        return wind.x, wind.y, wind.check_leakage
+
+def _load(args) -> tuple[np.ndarray, np.ndarray, bool]:
+    if args.dataset in REAL_DATASETS:
+        from .datasets import load_dataset
+
+        options = {
+            "wind": {"exog": args.exog or "speed"},
+            "appliances": {"freq": args.freq},
+            "air_quality": {"target": args.target, "exog": args.exog or "all"},
+        }[args.dataset]
+        data = load_dataset(args.dataset, args.csv, **options)
+        print(data.summary())
+        return data.x, data.y, data.check_leakage
     from .synthetic import make_clustered_exogenous, make_moving_front
 
     raw = (make_clustered_exogenous if args.dataset == "clusters" else make_moving_front)(n_steps=args.n_steps, seed=0)
@@ -325,9 +333,11 @@ def _load(args) -> tuple[np.ndarray, np.ndarray, bool]:
 
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--dataset", choices=("wind", "clusters", "moving_front"), default="wind")
-    p.add_argument("--csv", help="wind CSV (default: search /kaggle/input)")
-    p.add_argument("--exog", default="speed", help="wind exogenous set: speed or speed+power")
+    p.add_argument("--dataset", choices=REAL_DATASETS + ("clusters", "moving_front"), default="wind")
+    p.add_argument("--csv", help="data file (default: search /kaggle/input, then download for the UCI sets)")
+    p.add_argument("--exog", help="wind: speed (default) or speed+power; air_quality: all (default) or sensors")
+    p.add_argument("--freq", default="10min", help="appliances: 10min or 1h")
+    p.add_argument("--target", default="CO(GT)", help="air_quality target column")
     p.add_argument("--n-steps", type=int, default=8000, help="length of a synthetic series")
     p.add_argument("--out", required=True)
     p.add_argument("--seeds", type=int, default=5)

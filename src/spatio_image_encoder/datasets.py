@@ -16,13 +16,30 @@ Exogenous sets (``exog``):
   target history up to t is an input anyway) but it changes the question to
   "does the per-turbine breakdown help?"; the leakage check is turned off
   for it and results must be reported as a separate setting.
+
+UCI Appliances energy (``load_appliances``) and UCI Air Quality
+(``load_air_quality``) are described at their functions. ``load_dataset``
+loads any of the three by name.
+
+Loaders only clean: parse, mark missing values, remove duplicate or
+mostly-missing columns, remove look-ahead in the source, and apply fixed
+transforms with no fitted statistics (``log1p``). They never scale: every
+statistic (z-scores of the variables and the target) is fitted on the
+training rows inside ``prepare_data``, and missing inputs are filled there
+from the past only. Windows whose target or target history is missing are
+dropped by ``prepare_data``.
 """
 
 from __future__ import annotations
 
 import csv
+import io
+import os
 import re
+import urllib.request
 import warnings
+import zipfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -176,4 +193,378 @@ def load_wind(
     )
 
 
-__all__ = ["WIND_CSV_NAME", "WIND_EXOG_SETS", "WindDataset", "find_wind_csv", "load_wind"]
+
+
+# ----------------------------------------------------------------- shared
+
+
+@dataclass
+class SeriesDataset:
+    """A cleaned dataset ready for ``prepare_data``.
+
+    Attributes:
+        name: Dataset name.
+        x: Exogenous variables, (time, n_variables), float64, NaN where missing.
+        y: Target, (time,), NaN where missing, after ``target_transform``.
+        columns: Name of each column of ``x``.
+        time: Timestamps (``datetime64``), on a regular grid.
+        target: Name of the target column.
+        target_transform: ``"log1p"`` or ``None``. Scores on the ``original``
+            scale are in transformed units; ``inverse_target`` maps back.
+        check_leakage: What to pass to ``prepare_data``.
+        step: Time step of a row, as text.
+        notes: What cleaning did, one line per step.
+    """
+
+    name: str
+    x: np.ndarray
+    y: np.ndarray
+    columns: list[str]
+    time: np.ndarray
+    target: str
+    target_transform: str | None = None
+    check_leakage: bool = True
+    step: str = ""
+    notes: list[str] = field(default_factory=list)
+
+    def inverse_target(self, y: np.ndarray) -> np.ndarray:
+        """Undo ``target_transform`` (for predictions in the target's own unit)."""
+        return np.expm1(y) if self.target_transform == "log1p" else np.asarray(y)
+
+    def summary(self) -> str:
+        missing_x = float(np.isnan(self.x).mean())
+        missing_y = float(np.isnan(self.y).mean())
+        transform = f" ({self.target_transform})" if self.target_transform else ""
+        lines = [
+            f"{self.name}: {len(self.y)} rows of {self.step}, {self.time[0]} to {self.time[-1]}; "
+            f"{self.x.shape[1]} exogenous columns ({missing_x:.1%} missing); target {self.target}{transform} "
+            f"({missing_y:.1%} missing, mean {np.nanmean(self.y):.3f}, std {np.nanstd(self.y):.3f})"
+        ]
+        return "\n".join(lines + [f"  - {n}" for n in self.notes])
+
+
+def default_cache_dir() -> Path:
+    """Where downloads go: ``$SPATIO_DATA`` or ``~/.cache/spatio_image_encoder``."""
+    return Path(os.environ.get("SPATIO_DATA", Path.home() / ".cache" / "spatio_image_encoder"))
+
+
+def find_file(names: Sequence[str], roots: Sequence[str | Path] = ("/kaggle/input",)) -> Path | None:
+    """The first file called one of ``names`` under any of ``roots`` (searched recursively)."""
+    for root in roots:
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        for name in names:
+            hits = sorted(root.rglob(name))
+            if hits:
+                return hits[0]
+    return None
+
+
+def _download(urls: Sequence[str], member: str, cache_dir: Path) -> Path:
+    """Fetch ``member`` (a file, or a file inside a zip) from the first URL that works."""
+    target = cache_dir / member
+    if target.exists():
+        return target
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    errors = []
+    for url in urls:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                payload = response.read()
+        except OSError as exc:  # URLError and HTTP errors
+            errors.append(f"{url}: {exc}")
+            continue
+        if url.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                names = [n for n in archive.namelist() if Path(n).name == member]
+                if not names:
+                    errors.append(f"{url}: no {member} in the archive ({archive.namelist()})")
+                    continue
+                payload = archive.read(names[0])
+        target.write_bytes(payload)
+        return target
+    raise FileNotFoundError(f"could not download {member}:\n  " + "\n  ".join(errors))
+
+
+def _locate(path, names: Sequence[str], urls: Sequence[str], download: bool, cache_dir) -> Path:
+    if path is not None:
+        return Path(path)
+    cache_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    found = find_file(names, ("/kaggle/input", cache_dir))
+    if found is not None:
+        return found
+    if not download:
+        raise FileNotFoundError(f"{names[0]} not under /kaggle/input or {cache_dir}; pass path or download=True")
+    return _download(urls, names[0], cache_dir)
+
+
+def _drop_mostly_missing(x: np.ndarray, columns: list[str], max_missing: float, decide_rows: int,
+                         keep: Sequence[str] = ()) -> tuple[np.ndarray, list[str], list[str]]:
+    """Drop columns missing on more than ``max_missing`` of the first ``decide_rows`` rows."""
+    frac = np.isnan(x[:decide_rows]).mean(axis=0)
+    drop = [c for c, f in zip(columns, frac) if f > max_missing and c not in keep]
+    kept = [i for i, c in enumerate(columns) if c not in drop]
+    return x[:, kept], [columns[i] for i in kept], drop
+
+
+def _to_float(value: str, decimal_comma: bool = False) -> float:
+    value = value.strip().strip('"')
+    if decimal_comma:
+        value = value.replace(",", ".")
+    if value in ("", "nan", "NaN", "NA"):
+        return np.nan
+    return float(value)
+
+
+# --------------------------------------------------------------- appliances
+
+APPLIANCES_FILE = "energydata_complete.csv"
+APPLIANCES_URLS = (
+    "https://archive.ics.uci.edu/static/public/374/appliances+energy+prediction.zip",
+    "https://raw.githubusercontent.com/LuisM78/Appliances-energy-prediction-data/master/energydata_complete.csv",
+)
+APPLIANCES_WEATHER = ("T_out", "Press_mm_hg", "RH_out", "Windspeed", "Visibility", "Tdewpoint")
+
+
+def load_appliances(
+    path: str | Path | None = None,
+    freq: str = "10min",
+    target_transform: str | None = "log1p",
+    include_lights: bool = True,
+    include_random: bool = True,
+    download: bool = True,
+    cache_dir: str | Path | None = None,
+) -> SeriesDataset:
+    """UCI Appliances energy prediction (Candanedo et al., 2017).
+
+    About 4.5 months of 10-minute rows from one house: appliance energy
+    (``Appliances``, Wh, the target), lighting energy (``lights``),
+    temperature and humidity in 9 rooms (``T1``..``T9``, ``RH_1``..``RH_9``,
+    a wireless sensor network), outdoor weather from the nearest airport
+    (``T_out``, ``Press_mm_hg``, ``RH_out``, ``Windspeed``, ``Visibility``,
+    ``Tdewpoint``) and two random variables (``rv1``, ``rv2``) the authors
+    added to test feature selection.
+
+    Cleaning:
+
+    * The weather columns are hourly readings **linearly interpolated** to
+      10 minutes, so a 10-minute row contains up to 50 minutes of the next
+      reading (checked: zero deviation from the interpolation). With
+      ``freq="10min"`` each hourly reading is held until the next one
+      (causal); with ``freq="1h"`` rows are hourly.
+    * ``rv2`` is an exact copy of ``rv1``; it is dropped. ``rv1`` is pure
+      noise and is kept as a control (a good layout should put it apart)
+      unless ``include_random=False``.
+    * The target is heavy-tailed (median 60 Wh, max 1080 Wh); ``log1p`` by
+      default. ``original``-scale scores are then in log1p(Wh).
+
+    Args:
+        path: The CSV; default: search ``/kaggle/input`` and the cache, else
+            download (UCI, then the authors' GitHub copy).
+        freq: ``"10min"`` (19,735 rows) or ``"1h"``: hourly rows, the mean of
+            each hour's six 10-minute rows ending at the label, weather as
+            read at the hour.
+        target_transform: ``"log1p"`` or ``None`` (raw Wh).
+        include_lights: Keep ``lights`` as an exogenous variable.
+    """
+    if freq not in ("10min", "1h"):
+        raise ValueError("freq must be '10min' or '1h'")
+    if target_transform not in ("log1p", None):
+        raise ValueError("target_transform must be 'log1p' or None")
+    path = _locate(path, (APPLIANCES_FILE,), APPLIANCES_URLS, download, cache_dir)
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        header = [h.strip() for h in next(reader)]
+        rows = [r for r in reader if r and r[0].strip()]
+    if "Appliances" not in header or "date" not in header:
+        raise ValueError(f"{path} does not look like {APPLIANCES_FILE}: header {header[:5]}...")
+    time = np.array([np.datetime64(r[header.index("date")].strip().replace(" ", "T"), "m") for r in rows])
+    names = [h for h in header if h != "date"]
+    data = np.array([[_to_float(r[header.index(n)]) for n in names] for r in rows])
+    order = np.argsort(time, kind="stable")
+    time, data = time[order], data[order]
+    notes = []
+
+    weather = [names.index(c) for c in APPLIANCES_WEATHER if c in names]
+    on_hour = (time.astype("datetime64[m]").astype(np.int64) % 60) == 0
+    if freq == "10min":
+        held = data[:, weather].copy()
+        last = np.where(on_hour, np.arange(len(time)), -1)
+        np.maximum.accumulate(last, out=last)
+        held = np.where(last[:, None] >= 0, held[np.clip(last, 0, None)], np.nan)
+        data[:, weather] = held
+        notes.append("weather columns held at the last hourly reading (the source interpolates between hours)")
+        step = "10 min"
+    else:
+        minutes = time.astype("datetime64[m]").astype(np.int64)
+        hour_end = -(-minutes // 60) * 60  # label each row with the end of its hour: (t-60, t]
+        labels, inverse = np.unique(hour_end, return_inverse=True)
+        sums = np.zeros((len(labels), data.shape[1]))
+        np.add.at(sums, inverse, data)
+        counts = np.bincount(inverse, minlength=len(labels))[:, None]
+        hourly = sums / counts
+        at_hour = {m: i for i, m in enumerate(minutes)}
+        for j in weather:
+            hourly[:, j] = [data[at_hour[m], j] if m in at_hour else np.nan for m in labels]
+        complete = counts[:, 0] == 6
+        data, time = hourly[complete], labels[complete].astype("datetime64[m]")
+        notes.append(f"hourly: mean of the six 10-minute rows in (t-1h, t]; weather as read at t; "
+                     f"{int((~complete).sum())} incomplete edge hours dropped")
+        step = "1 h"
+
+    if "rv1" in names and "rv2" in names and np.allclose(data[:, names.index("rv1")], data[:, names.index("rv2")]):
+        keep = [i for i, n in enumerate(names) if n != "rv2"]
+        data, names = data[:, keep], [names[i] for i in keep]
+        notes.append("rv2 dropped: an exact copy of rv1")
+    exog = [n for n in names if n != "Appliances"
+            and (include_lights or n != "lights") and (include_random or n not in ("rv1", "rv2"))]
+    if not include_random:
+        notes.append("random variables rv1/rv2 left out")
+    y = data[:, names.index("Appliances")]
+    if target_transform == "log1p":
+        y = np.log1p(y)
+        notes.append("target log1p(Wh)")
+    x = data[:, [names.index(n) for n in exog]]
+    return SeriesDataset("appliances", x, y, exog, time, "Appliances", target_transform, True, step, notes)
+
+
+# -------------------------------------------------------------- air quality
+
+AIR_QUALITY_FILE = "AirQualityUCI.csv"
+AIR_QUALITY_URLS = ("https://archive.ics.uci.edu/static/public/360/air+quality.zip",)
+AIR_QUALITY_TARGETS = ("CO(GT)", "C6H6(GT)", "NOx(GT)", "NO2(GT)")
+AIR_QUALITY_MISSING = -200.0
+
+
+def load_air_quality(
+    path: str | Path | None = None,
+    target: str = "CO(GT)",
+    exog: str = "all",
+    max_missing: float = 0.5,
+    decide_fraction: float = 0.7,
+    target_transform: str | None = None,
+    download: bool = True,
+    cache_dir: str | Path | None = None,
+) -> SeriesDataset:
+    """UCI Air Quality (De Vito et al., 2008).
+
+    One year of hourly rows (March 2004 to April 2005) from a multisensor
+    device on an Italian roadside: five metal-oxide sensor responses
+    (``PT08.S1(CO)`` .. ``PT08.S5(O3)``), temperature, relative and absolute
+    humidity (``T``, ``RH``, ``AH``), and hourly reference-analyser
+    concentrations (``CO(GT)``, ``NMHC(GT)``, ``C6H6(GT)``, ``NOx(GT)``,
+    ``NO2(GT)``).
+
+    Cleaning:
+
+    * The file is ``;``-separated with decimal commas, and has two empty
+      trailing columns and empty trailing rows; all removed.
+    * ``-200`` marks a missing value; it becomes NaN.
+    * Rows are put on a complete hourly grid (missing hours become NaN rows).
+    * Columns missing on more than ``max_missing`` of the first
+      ``decide_fraction`` of rows (the training part, so the decision uses
+      no test data) are dropped: ``NMHC(GT)`` (about 90% missing). The
+      target is never dropped.
+
+    Missing inputs are forward-filled from the past in ``prepare_data``;
+    windows whose target or target history is missing are skipped.
+
+    Args:
+        target: One of ``AIR_QUALITY_TARGETS`` (default ``CO(GT)``).
+        exog: ``"all"`` (sensors, weather and the other reference
+            analysers) or ``"sensors"`` (the five sensors and ``T``, ``RH``,
+            ``AH`` only: the low-cost-device setting).
+        target_transform: ``"log1p"`` or ``None``.
+    """
+    if target not in AIR_QUALITY_TARGETS:
+        raise ValueError(f"target must be one of {AIR_QUALITY_TARGETS}")
+    if exog not in ("all", "sensors"):
+        raise ValueError("exog must be 'all' or 'sensors'")
+    path = _locate(path, (AIR_QUALITY_FILE,), AIR_QUALITY_URLS, download, cache_dir)
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    first = text.splitlines()[0]
+    delimiter = ";" if first.count(";") > first.count(",") else ","
+    decimal_comma = delimiter == ";"
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    header = [h.strip() for h in next(reader)]
+    keep = [i for i, h in enumerate(header) if h]
+    header = [header[i] for i in keep]
+    if "Date" not in header or "Time" not in header:
+        raise ValueError(f"{path} does not look like {AIR_QUALITY_FILE}: header {header[:5]}...")
+    rows = [[r[i] if i < len(r) else "" for i in keep] for r in reader]
+    rows = [r for r in rows if r[header.index("Date")].strip()]
+
+    def stamp(date: str, clock: str) -> np.datetime64:
+        d, m, yr = date.strip().split("/")
+        hh, mm, ss = clock.strip().replace(":", ".").split(".")
+        return np.datetime64(f"{int(yr):04d}-{int(m):02d}-{int(d):02d}T{int(hh):02d}:{int(mm):02d}", "h")
+
+    time = np.array([stamp(r[header.index("Date")], r[header.index("Time")]) for r in rows])
+    names = [h for h in header if h not in ("Date", "Time")]
+    data = np.array([[_to_float(r[header.index(n)], decimal_comma) for n in names] for r in rows])
+    data[data == AIR_QUALITY_MISSING] = np.nan
+    notes = [f"{AIR_QUALITY_MISSING:g} marks missing values: set to NaN"]
+
+    order = np.argsort(time, kind="stable")
+    time, data = time[order], data[order]
+    if len(np.unique(time)) != len(time):
+        raise ValueError("duplicate timestamps in the air quality file")
+    grid = np.arange(time[0], time[-1] + np.timedelta64(1, "h"), np.timedelta64(1, "h"))
+    if len(grid) != len(time):
+        full = np.full((len(grid), data.shape[1]), np.nan)
+        full[(time - grid[0]).astype(np.int64)] = data
+        notes.append(f"{len(grid) - len(time)} missing hours inserted as empty rows")
+        data, time = full, grid
+
+    decide_rows = max(1, int(len(time) * decide_fraction))
+    data, names, dropped = _drop_mostly_missing(data, names, max_missing, decide_rows, keep=(target,))
+    if dropped:
+        notes.append(f"dropped (> {max_missing:.0%} missing in the first {decide_fraction:.0%} of rows): {dropped}")
+    exog_names = [n for n in names if n != target]
+    if exog == "sensors":
+        exog_names = [n for n in exog_names if n.startswith("PT08") or n in ("T", "RH", "AH")]
+        notes.append("exogenous = metal-oxide sensors and T, RH, AH only")
+    y = data[:, names.index(target)]
+    if target_transform == "log1p":
+        y = np.log1p(y)
+        notes.append("target log1p")
+    elif target_transform is not None:
+        raise ValueError("target_transform must be 'log1p' or None")
+    x = data[:, [names.index(n) for n in exog_names]]
+    return SeriesDataset("air_quality", x, y, exog_names, time, target, target_transform, True, "1 h", notes)
+
+
+# ------------------------------------------------------------------ registry
+
+DATASETS: dict[str, Callable] = {"wind": load_wind, "appliances": load_appliances, "air_quality": load_air_quality}
+
+
+def load_dataset(name: str, path: str | Path | None = None, **kwargs):
+    """Load ``"wind"``, ``"appliances"`` or ``"air_quality"``.
+
+    The result has ``x``, ``y``, ``check_leakage`` and ``summary()`` whatever
+    the dataset, so notebooks can switch with one setting.
+    """
+    if name not in DATASETS:
+        raise ValueError(f"unknown dataset {name!r}; choose from {sorted(DATASETS)}")
+    return DATASETS[name](path, **kwargs)
+
+
+__all__ = [
+    "AIR_QUALITY_FILE",
+    "AIR_QUALITY_TARGETS",
+    "APPLIANCES_FILE",
+    "DATASETS",
+    "SeriesDataset",
+    "WIND_CSV_NAME",
+    "WIND_EXOG_SETS",
+    "WindDataset",
+    "default_cache_dir",
+    "find_file",
+    "find_wind_csv",
+    "load_air_quality",
+    "load_appliances",
+    "load_dataset",
+    "load_wind",
+]

@@ -147,3 +147,18 @@ def test_command_line(wind_csv, tmp_path, capsys):
           "--horizons", "1,6", "--resolution", "8", "--models", "seasonal_naive,ridge", "--epochs", "1"])
     out = capsys.readouterr().out
     assert "ridge" in out and "horizon 6" in out
+
+
+def test_command_line_uci(tmp_path, capsys):
+    from test_datasets import write_air_quality_csv, write_appliances_csv
+
+    app, aq = tmp_path / "energydata_complete.csv", tmp_path / "AirQualityUCI.csv"
+    write_appliances_csv(app)
+    write_air_quality_csv(aq)
+    for name, path, extra in (("appliances", app, ["--freq", "10min"]), ("air_quality", aq, ["--target", "NO2(GT)"])):
+        main(["--dataset", name, "--csv", str(path), "--out", str(tmp_path / name), "--seeds", "1", "--seq-len", "6",
+              "--horizons", "1,6", "--resolution", "8", "--models", "seasonal_naive,ridge,simvp,simvp+shuffled",
+              "--epochs", "1", *extra])
+        out = capsys.readouterr().out
+        assert out.startswith(name) and "| simvp+shuffled |" in out
+        assert "| simvp |" in out.split("layout control")[1]  # the paired similarity-vs-shuffled row
