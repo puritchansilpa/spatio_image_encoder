@@ -1,0 +1,91 @@
+import pytest
+
+pytest.importorskip("torch")
+
+from spatio_image_encoder import ChronologicalSplit, EncoderConfig, LayoutConfig, RenderConfig, WindowSpec, make_moving_front  # noqa: E402
+from spatio_image_encoder.benchmarks.nn.training import TrainConfig  # noqa: E402
+from spatio_image_encoder.campaign import CampaignSettings, campaign_plan, campaign_report, run_campaign  # noqa: E402
+from spatio_image_encoder.experiment import read_results  # noqa: E402
+
+TINY = TrainConfig(epochs=1, max_train_batches=2, batch_size=32, device="cpu")
+N = 600
+RAW = make_moving_front(n_steps=N, n_sensors=20, seed=0)
+SPEC = WindowSpec(seq_len=6, horizons=(1, 6))
+SPLIT = ChronologicalSplit.from_ratios(N, 0.6, 0.2)
+ENC = EncoderConfig(layout=LayoutConfig(method="pca"), render=RenderConfig(resolution=(12, 12)))
+SETTINGS = CampaignSettings(
+    seeds=(0, 1), image_models=("simvp",), only=("seasonal_naive", "ridge", "simvp", "simvp+shuffled"), train=TINY,
+    history_fractions=(1.0, 0.3), history_seeds=(0,), ablation_names=("layout:grid", "exog:off"), ablation_seeds=(0,),
+)
+
+
+def test_campaign_runs_the_chosen_tasks_and_resumes(tmp_path):
+    messages = []
+    status = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("benchmark", "history", "ablation"),
+                          settings=SETTINGS, encoder=ENC, log=messages.append)
+    assert status.finished and status.state["tune"] == "not chosen"
+    root = tmp_path / "default"
+    bench = read_results(root / "benchmark" / "results.csv")
+    assert {(r["model"], r["seed"]) for r in bench} == {(m, s) for m in SETTINGS.only for s in (0, 1)}
+    assert (root / "history" / "frac_0.3" / "results.csv").exists()
+    assert not (root / "history" / "frac_1").exists()  # the 100% point is the benchmark folder
+    abl = read_results(root / "ablation" / "results.csv")
+    assert {r["model"] for r in abl} == {"simvp@full", "simvp@layout:grid", "simvp@exog:off"}
+    # order: seed 0 of the benchmark comes before the history sweep and the ablations
+    first = next(i for i, m in enumerate(messages) if "history sweep" in m)
+    assert any("benchmark: seed 0" in m for m in messages[:first])
+
+    report = campaign_report(tmp_path, horizons=(1, 6))
+    for heading in ("## Benchmark", "Layout control", "### Cost", "## History sweep", "## Ablations", "horizon 6"):
+        assert heading in report
+
+    messages = []
+    again = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("benchmark", "history", "ablation"),
+                         settings=SETTINGS, encoder=ENC, log=messages.append)
+    assert again.finished
+    assert not any(m.startswith("[1/") for m in messages)  # nothing retrained
+
+
+def test_only_one_task(tmp_path):
+    status = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("ablation",), settings=SETTINGS, encoder=ENC,
+                          log=lambda *_: None)
+    assert status.state == {"tune": "not chosen", "benchmark": "not chosen", "history": "not chosen", "ablation": "done"}
+    assert not (tmp_path / "default" / "benchmark").exists()
+    with pytest.raises(ValueError):
+        run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("nope",), settings=SETTINGS)
+
+
+def test_out_of_time_stops_cleanly(tmp_path):
+    status = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("benchmark", "ablation"), settings=SETTINGS,
+                          encoder=ENC, max_hours=0.0, log=lambda *_: None)
+    assert not status.finished
+    assert status.state["benchmark"] == "incomplete" and status.state["ablation"] == "incomplete"
+    assert "run again" in status.summary()
+
+
+def test_tuning_feeds_every_task(tmp_path):
+    pytest.importorskip("optuna")
+    settings = CampaignSettings(
+        seeds=(0,), image_models=("simvp",), only=("ridge", "simvp", "simvp+shuffled"), train=TINY,
+        trials={"simvp": 2, "ridge": 1}, top_k=1, rerun_seeds=(0,), search_train=TINY,
+        history_fractions=(1.0, 0.3), history_seeds=(0,), ablation_names=("exog:off",), ablation_seeds=(0,),
+    )
+    status = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, settings=settings, log=lambda *_: None)
+    assert status.finished and status.state["tune"] == "done"
+    assert (tmp_path / "tuning" / "selections.json").exists() and (tmp_path / "tuning" / "layout.pkl").exists()
+    assert (tmp_path / "tuned" / "benchmark" / "results.csv").exists() and not (tmp_path / "default").exists()
+    report = campaign_report(tmp_path)
+    assert "## Tuned settings" in report and "simvp+shuffled" in report
+
+    # without "tune" in the tasks, the saved selections are still used
+    status = run_campaign(RAW.x, RAW.y, SPEC, SPLIT, tmp_path, tasks=("benchmark",), settings=settings,
+                          log=lambda *_: None)
+    assert status.finished and status.root == tmp_path / "tuned"
+
+
+def test_plan_counts_runs():
+    text = campaign_plan(("tune", "benchmark", "history", "ablation"), SETTINGS, n_exog=20, encoder=ENC)
+    assert "benchmark  4 jobs x 2 seeds = 8 runs" in text
+    assert "history    4 jobs x 1 shorter fractions x 1 seeds = 4 runs" in text
+    assert "ablation   3 configurations x 1 backbones x 1 seeds = 3 runs" in text
+    assert "tune" in text

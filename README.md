@@ -40,6 +40,7 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     experiment.py           run_experiment: every baseline and every seed of the backbones, resumable; CLI
     ablation.py             one-change-at-a-time ablations of the representation, paired table
     history.py              history-length sweep: train on the last 100/30/10/3% of the training period
+    campaign.py             run_campaign: tuning, benchmark, history sweep and ablations for one dataset, resumable
     plots.py                figures: error vs history length, accuracy vs training cost (matplotlib)
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
@@ -61,6 +62,7 @@ notebooks/kaggle_tuning.ipynb         staged, resumable tuning of every model, t
 notebooks/kaggle_benchmark.ipynb      real data (wind, appliances, air quality): all baselines + all seeds of the 3 backbones + layout control
 notebooks/kaggle_ablation.ipynb       ablations: layout, splat size, channels, static channels, exogenous on/off
 notebooks/kaggle_history.ipynb        history-length sweep, layout gap by history, figure
+notebooks/kaggle_run_all.ipynb        everything for one dataset; switch tasks on or off (start here)
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
@@ -245,6 +247,27 @@ Gap statement for related work: existing image methods encode time, existing exo
 - Data licences: confirm that the Kaggle copies may be redistributed or point only to the originals.
 
 ## 10. Running
+
+**Everything for one dataset:** `notebooks/kaggle_run_all.ipynb`. Choose `DATASET`, switch the tasks on or off in `RUN` (`tune`, `benchmark`, `history`, `ablation`) and run all. Every session stops before `MAX_HOURS`; add the saved output as an input to the next session and run again to continue. The task notebooks below do the same steps one at a time.
+
+```python
+from spatio_image_encoder.campaign import CampaignSettings, campaign_report, run_campaign
+
+status = run_campaign(x, y, spec, split, "/kaggle/working/all_wind", tasks=("tune", "benchmark", "history", "ablation"),
+                      settings=CampaignSettings(seeds=range(5)), max_hours=10.5)
+print(status.summary())                     # done / incomplete per task
+print(campaign_report("/kaggle/working/all_wind", horizons=(1, 6, 24)))
+```
+
+The order puts early results first:
+1. Tuning. The other tasks wait for it, so that no run is spent on settings that are about to change.
+2. Benchmark seed 0.
+3. The benchmark seeds that the history sweep shares.
+4. The history sweep.
+5. The ablations.
+6. The remaining benchmark seeds.
+
+Results go to `default/` or `tuned/`, so runs on default and tuned settings never mix.
 
 Install (Python 3.10+):
 
