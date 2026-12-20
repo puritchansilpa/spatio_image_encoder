@@ -44,7 +44,8 @@ def plot_history(rows: Sequence[dict], models: Sequence[str], part: str = "test"
                  legend: bool = True):
     """MSE (full-history z-score) against the fraction of training history, mean ± std over seeds.
 
-    ``models`` fixes each line's colour by its position (at most 8). A
+    ``models`` fixes each line's colour by its position (at most 8), whether or not it ran, so a
+    model keeps its colour across figures. A
     ``<name>+shuffled`` model shares its base model's colour, dashed;
     ``seasonal_naive`` is grey.
     """
