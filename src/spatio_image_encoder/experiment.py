@@ -34,7 +34,7 @@ from typing import Any
 import numpy as np
 
 from .benchmarks.base import Forecaster
-from .benchmarks.metrics import evaluate
+from .benchmarks.metrics import evaluate, forecast_errors
 from .config import EncoderConfig, LayoutConfig, RenderConfig
 from .tuning import SEARCH_SPACES, Selection, TuningProblem, build_model, encoder_params
 from .windows import ChronologicalSplit, WindowSpec
@@ -42,6 +42,7 @@ from .windows import ChronologicalSplit, WindowSpec
 RESULT_FIELDS = (
     "dataset", "model", "layout", "seed", "part", "scale", "horizon", "mse", "mae",
     "uses_exog", "n_parameters", "fit_seconds", "best_epoch",
+    "epochs", "predict_seconds", "n_windows", "peak_gpu_mb", "device",
 )
 IMAGE_BACKBONES = ("convlstm", "simvp", "predformer")
 
@@ -109,9 +110,9 @@ def default_jobs(
 
 def _typed(row: Mapping[str, str]) -> dict:
     out: dict[str, Any] = dict(row)
-    for key in ("mse", "mae", "fit_seconds"):
+    for key in ("mse", "mae", "fit_seconds", "predict_seconds", "peak_gpu_mb"):
         out[key] = float(row[key]) if row.get(key) not in (None, "") else None
-    for key in ("seed", "n_parameters", "best_epoch"):
+    for key in ("seed", "n_parameters", "best_epoch", "epochs", "n_windows"):
         out[key] = int(float(row[key])) if row.get(key) not in (None, "") else None
     out["horizon"] = int(row["horizon"]) if str(row["horizon"]).isdigit() else row["horizon"]
     out["uses_exog"] = str(row.get("uses_exog")) in ("True", "true", "1")
@@ -129,8 +130,12 @@ def read_results(path: str | Path) -> list[dict]:
 
 def _append(path: Path, rows: Sequence[dict]) -> None:
     new = not path.exists()
+    fields = RESULT_FIELDS
+    if not new:  # keep the columns of a file written by an earlier version
+        with open(path, newline="") as f:
+            fields = next(csv.reader(f), None) or RESULT_FIELDS
     with open(path, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=RESULT_FIELDS, extrasaction="ignore")
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if new:
             writer.writeheader()
         writer.writerows(rows)
@@ -183,6 +188,7 @@ def run_experiment(
     save_predictions: bool = True,
     dataset: str = "",
     log: Callable[[str], None] = print,
+    reference: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> list[dict]:
     """Train every job once per seed, appending results as each run ends; resumable.
 
@@ -201,6 +207,14 @@ def run_experiment(
             runs). Run again to continue.
         save_predictions: Write ``predictions/<label>__seed<k>.npz``.
         dataset: Tag stored in every row (for merging datasets later).
+        reference: ``(mean, std)`` of the target in its original unit. Adds
+            rows with ``scale="reference"``: errors on that fixed z-score,
+            comparable across runs whose training statistics differ (the
+            history sweep fixes it to the full training period).
+
+    Each run also records its cost: ``fit_seconds``, ``epochs`` trained,
+    ``predict_seconds`` and ``n_windows`` per part, ``peak_gpu_mb`` (peak
+    allocated during fit and predict, data included) and ``device``.
 
     Returns:
         All rows in ``results.csv``, earlier sessions' included.
@@ -232,6 +246,7 @@ def run_experiment(
     todo = [(j, s) for j, s in plan if (j.label, s) not in done]
     log(f"{len(plan) - len(todo)} of {len(plan)} runs already in {results_path}; {len(todo)} to go")
     started = time.perf_counter()
+    device = _device_name()
 
     for i, (job, seed) in enumerate(todo, 1):
         if max_hours is not None:
@@ -241,6 +256,7 @@ def run_experiment(
                 break
         data = problem.data(job.encoder, job.layout, job.shuffle_seed)
         model = job.model.clone(seed)
+        _reset_peak()
         t0 = time.perf_counter()
         model.fit(data)
         seconds = time.perf_counter() - t0
@@ -253,12 +269,21 @@ def run_experiment(
             "dataset": dataset, "model": job.label, "layout": job.layout, "seed": seed,
             "uses_exog": model.uses_exog and job.encoder.get("enc.exog", "on") != "off", "n_parameters": n_parameters, "fit_seconds": round(seconds, 2),
             "best_epoch": None if history is None else history.best_epoch,
+            "epochs": None if history is None else len(history.val_loss) or None, "device": device,
         }
         rows, preds = [], {}
         for part in parts:
+            t1 = time.perf_counter()
             pred = model.predict(data, part)
+            cost = {"predict_seconds": round(time.perf_counter() - t1, 4), "n_windows": len(data.ends[part])}
             preds[part] = pred
-            rows += [{**meta, **r} for r in evaluate(pred, data, part)]
+            scored = evaluate(pred, data, part)
+            if reference is not None:
+                scored += _reference_errors(pred, data, part, reference)
+            rows += [{**meta, **cost, **r} for r in scored]
+        peak = _peak_mb()
+        for r in rows:
+            r["peak_gpu_mb"] = peak
         _append(results_path, rows)
         if save_predictions:
             np.savez_compressed(
@@ -271,6 +296,38 @@ def run_experiment(
         del model
         _free_gpu()
     return read_results(results_path)
+
+
+def _reference_errors(pred_scaled, data, part, reference) -> list[dict]:
+    mean, std = (np.asarray(v, dtype=np.float64).reshape(-1) for v in reference)
+    pred = (data.inverse_target(pred_scaled) - mean) / std
+    true = (data.inverse_target(data.targets(part)) - mean) / std
+    return [{"part": part, "scale": "reference", **row} for row in forecast_errors(pred, true, data.horizons)]
+
+
+def _cuda():
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch if torch.cuda.is_available() else None
+
+
+def _device_name() -> str:
+    torch = _cuda()
+    return torch.cuda.get_device_name(0) if torch else "cpu"
+
+
+def _reset_peak() -> None:
+    torch = _cuda()
+    if torch:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _peak_mb() -> float | None:
+    torch = _cuda()
+    return round(torch.cuda.max_memory_allocated() / 2**20, 1) if torch else None
 
 
 def _free_gpu() -> None:
@@ -365,6 +422,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                                       "layout,size,channels,static,exog")
     p.add_argument("--ablation-names", help="exact ablations, e.g. layout:grid,exog:off (the reference always runs)")
     p.add_argument("--backbones", default="simvp", help="backbones for --ablation, comma list")
+    p.add_argument("--history", help="history sweep instead of the benchmark: training fractions, e.g. 1,0.3,0.1,0.03")
+    p.add_argument("--full-dir", help="--history: the benchmark's folder, reused for fraction 1")
     args = p.parse_args(argv)
 
     from .benchmarks.nn.training import TrainConfig
@@ -395,6 +454,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.models != "all":
         wanted = set(args.models.split(","))
         jobs = [j for j in jobs if j.label in wanted]
+    if args.history:
+        _run_history(args, problem, jobs, spec)
+        return
     rows = run_experiment(problem, args.out, jobs, seeds=range(args.seeds), order=args.order,
                           max_hours=args.max_hours, dataset=args.dataset)
 
@@ -404,6 +466,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     for h in spec.horizons:
         print(f"\nhorizon {h}\n" + results_table(rows, part="test", scale="scaled", horizon=h))
     print("\nlayout control (test, scaled, all horizons)\n" + layout_control_table(rows))
+    print("\ncost (test, scaled, all horizons)\n" + cost_table(rows))
+
+
+def _run_history(args, problem, jobs, spec) -> None:
+    from .history import history_sweep, history_table, layout_gap_by_history
+
+    fractions = tuple(float(f) for f in args.history.split(","))
+    rows = history_sweep(problem, args.out, jobs, fractions=fractions, seeds=range(args.seeds),
+                         full_dir=args.full_dir, max_hours=args.max_hours, dataset=args.dataset)
+    print("\nhistory sweep (test, full-history z-score, all horizons)\n" + history_table(rows))
+    for h in spec.horizons:
+        print(f"\nhorizon {h}\n" + history_table(rows, horizon=h))
+    print("\nlayout gap by history (shuffled - similarity; wins/seeds)\n" + layout_gap_by_history(rows))
 
 
 def _run_ablation(args, problem, encoder, train, selections, spec) -> None:
@@ -424,6 +499,57 @@ def _run_ablation(args, problem, encoder, train, selections, spec) -> None:
             print(f"\nhorizon {h}\n" + ablation_table(rows, backbone, horizon=h))
 
 
+def cost_summary(rows: Sequence[dict], part: str = "test", scale: str = "scaled", horizon="all") -> list[dict]:
+    """Accuracy and cost per model, averaged over seeds, sorted by MSE.
+
+    Each entry: ``model``, ``mse``, ``mse_std``, ``seeds``, ``n_parameters``,
+    ``fit_minutes``, ``epochs``, ``seconds_per_epoch``, ``ms_per_1k_windows``
+    (prediction on ``part``), ``peak_gpu_mb`` and ``device``. Costs that a
+    model or an older results file did not record are ``None``.
+    """
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        if r["part"] == part and r["scale"] == scale and r["horizon"] == horizon:
+            groups.setdefault(r["model"], []).append(r)
+
+    def mean(values):
+        values = [v for v in values if v is not None]
+        return float(np.mean(values)) if values else None
+
+    out = []
+    for model, rs in groups.items():
+        fit = mean(r.get("fit_seconds") for r in rs)
+        epochs = mean(r.get("epochs") for r in rs)
+        per_1k = mean(1000 * r["predict_seconds"] / r["n_windows"] for r in rs
+                      if r.get("predict_seconds") is not None and r.get("n_windows"))
+        out.append({
+            "model": model, "mse": mean(r["mse"] for r in rs), "mse_std": float(np.std([r["mse"] for r in rs])),
+            "seeds": len(rs), "n_parameters": rs[0].get("n_parameters"),
+            "fit_minutes": None if fit is None else fit / 60, "epochs": epochs,
+            "seconds_per_epoch": None if fit is None or not epochs else fit / epochs,
+            "ms_per_1k_windows": per_1k * 1000 if per_1k is not None else None,
+            "peak_gpu_mb": mean(r.get("peak_gpu_mb") for r in rs),
+            "device": ", ".join(sorted({str(r.get("device")) for r in rs if r.get("device")})) or None,
+        })
+    return sorted(out, key=lambda e: e["mse"])
+
+
+def cost_table(rows: Sequence[dict], part: str = "test", scale: str = "scaled", horizon="all") -> str:
+    """``cost_summary`` as a markdown table: accuracy next to parameters, training and inference cost."""
+    def fmt(value, spec):
+        return "-" if value is None else format(value, spec)
+
+    lines = ["| model | MSE | params | fit (min) | epochs | s / epoch | predict (ms / 1k windows) | peak GPU (MB) | device |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for e in cost_summary(rows, part, scale, horizon):
+        lines.append(
+            f"| {e['model']} | {e['mse']:.4f} ± {e['mse_std']:.4f} | {fmt(e['n_parameters'], ',')} | "
+            f"{fmt(e['fit_minutes'], '.1f')} | {fmt(e['epochs'], '.0f')} | {fmt(e['seconds_per_epoch'], '.1f')} | "
+            f"{fmt(e['ms_per_1k_windows'], '.0f')} | {fmt(e['peak_gpu_mb'], ',.0f')} | {e['device'] or '-'} |"
+        )
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     main()
 
@@ -432,6 +558,8 @@ __all__ = [
     "IMAGE_BACKBONES",
     "RESULT_FIELDS",
     "Job",
+    "cost_summary",
+    "cost_table",
     "default_jobs",
     "layout_control_table",
     "main",

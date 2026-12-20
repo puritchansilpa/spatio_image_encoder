@@ -19,6 +19,7 @@ umap = ["umap-learn>=0.5"]
 torch = ["torch>=2.1"]
 benchmarks = ["torch>=2.1", "lightgbm>=4.0"]
 tuning = ["torch>=2.1", "lightgbm>=4.0", "optuna>=3.4"]
+plots = ["matplotlib>=3.6"]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]

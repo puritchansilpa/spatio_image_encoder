@@ -39,6 +39,8 @@ src/spatio_image_encoder/   the encoder package (NumPy/SciPy/scikit-learn; PyTor
     datasets.py             load_wind, load_appliances, load_air_quality: cleaned real datasets (no scaling)
     experiment.py           run_experiment: every baseline and every seed of the backbones, resumable; CLI
     ablation.py             one-change-at-a-time ablations of the representation, paired table
+    history.py              history-length sweep: train on the last 100/30/10/3% of the training period
+    plots.py                figures: error vs history length, accuracy vs training cost (matplotlib)
     torch_data.py           PyTorch Dataset adapter
     utils.py                seed_everything
     benchmarks/             baselines scored on exactly the image model's windows
@@ -58,6 +60,7 @@ notebooks/kaggle_image_models.ipynb   the three backbones + shuffled-layout cont
 notebooks/kaggle_tuning.ipynb         staged, resumable tuning of every model, then the final run
 notebooks/kaggle_benchmark.ipynb      real data (wind, appliances, air quality): all baselines + all seeds of the 3 backbones + layout control
 notebooks/kaggle_ablation.ipynb       ablations: layout, splat size, channels, static channels, exogenous on/off
+notebooks/kaggle_history.ipynb        history-length sweep, layout gap by history, figure
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
@@ -142,7 +145,7 @@ Everything below is run on every dataset unless noted. "Layout" = DeepInsight (t
 - Exogenous variables on vs off (endogenous history only).
 - Baselines: seasonal naive, ridge/ARIMAX with lags, **LightGBM on lag features** (most likely to win, so it must be included), TimeXer or a patch transformer with covariates.
 
-**P2, history-length sweep (this is what makes "short history" a result)**
+**P2, history-length sweep (this is what makes "short history" a result)** (`history.py`, `notebooks/kaggle_history.ipynb`; see "History-length sweep" in section 10)
 - Train on 100%, 30%, 10%, 3% of history. Plot each model's error against history length. The expected story is that the layout's benefit grows as history shrinks, or it does not, and the plot says which.
 
 **P3, ablations** (`ablation.py`, `notebooks/kaggle_ablation.ipynb`; see "Ablations" in section 10)
@@ -336,6 +339,30 @@ python -m spatio_image_encoder.experiment --dataset wind --out /kaggle/working/w
 ```
 
 Use `--dataset appliances` (`--freq 1h` for hourly) or `--dataset air_quality` (`--target NO2(GT)`, `--exog sensors`) for the UCI sets, and `load_dataset(name)` in Python. Pass `--selections selections.json` (or `default_jobs(..., selections=...)`) to use the tuned configurations. All other notebooks also take these three `DATASET` names.
+
+### History-length sweep
+
+`spatio_image_encoder.history` trains every job on the most recent 100%, 30%, 10% and 3% of the training period, with the same validation and test windows (checked). Scalers, the layout, the static channels and the models are all fitted on the shortened history only. Errors are reported on the full-history target z-score (`scale="reference"`): each run's own `scaled` scale is fitted on its own training rows, so it is not comparable across fractions. The leakage check runs once, on the full history, because a few hundred rows can be fitted almost exactly by chance.
+
+The 100% point is an ordinary benchmark run: pass the benchmark's folder as `full_dir` (or `--full-dir`) to reuse it. Runs go seed by seed across fractions and resume like the benchmark.
+
+```bash
+python -m spatio_image_encoder.experiment --dataset wind --out /kaggle/working/history_wind --seeds 3 --history 1,0.3,0.1,0.03 --full-dir /kaggle/working/wind_speed --max-hours 11
+```
+
+```python
+from spatio_image_encoder.history import history_sweep, history_table, layout_gap_by_history
+from spatio_image_encoder.plots import plot_history
+
+rows = history_sweep(problem, out, default_jobs(TrainConfig()), seeds=range(3), full_dir=benchmark_out)
+print(history_table(rows))            # MSE per fraction, and shortest / full
+print(layout_gap_by_history(rows))    # shuffled - similarity per fraction: does the layout help more with less data?
+plot_history(rows, ["simvp", "simvp+shuffled", "lightgbm", "itransformer", "seasonal_naive"])
+```
+
+### Cost
+
+Every run records `fit_seconds`, `epochs` trained, `predict_seconds` and `n_windows` per part, `peak_gpu_mb` (peak allocated during fit and predict, data on the device included) and `device`. `cost_table(rows)` puts test MSE next to parameters, minutes per run, seconds per epoch, milliseconds per 1,000 predicted windows and peak GPU memory. `plot_cost(rows)` draws MSE against training time. The benchmark notebook and the command line print both. A `results.csv` written before these columns existed still resumes: new rows keep its columns, and the cost columns show `-`.
 
 ### Ablations
 
