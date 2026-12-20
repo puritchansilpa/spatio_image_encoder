@@ -40,7 +40,8 @@ def _axes(ax, size):
     return ax
 
 
-def plot_history(rows: Sequence[dict], models: Sequence[str], part: str = "test", horizon="all", ax=None):
+def plot_history(rows: Sequence[dict], models: Sequence[str], part: str = "test", horizon="all", ax=None,
+                 legend: bool = True):
     """MSE (full-history z-score) against the fraction of training history, mean ± std over seeds.
 
     ``models`` fixes each line's colour by its position (at most 8). A
@@ -78,7 +79,8 @@ def plot_history(rows: Sequence[dict], models: Sequence[str], part: str = "test"
     ax.set_ylabel(f"{part} MSE (z-score of full-history target)", color=TEXT, fontsize=10)
     title = "All horizons" if horizon == "all" else f"Horizon {horizon} steps"
     ax.set_title(f"{title}: error as training history shrinks (lower is better)", color=TEXT, fontsize=10, loc="left")
-    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    if legend:
+        ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper left", bbox_to_anchor=(1.01, 1.0))
     return ax
 
 
