@@ -78,7 +78,7 @@ def plot_history(rows: Sequence[dict], models: Sequence[str], part: str = "test"
     ax.set_ylabel(f"{part} MSE (z-score of full-history target)", color=TEXT, fontsize=10)
     title = "All horizons" if horizon == "all" else f"Horizon {horizon} steps"
     ax.set_title(f"{title}: error as training history shrinks (lower is better)", color=TEXT, fontsize=10, loc="left")
-    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper right")
+    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper left", bbox_to_anchor=(1.01, 1.0))
     return ax
 
 
@@ -97,7 +97,7 @@ def plot_cost(rows: Sequence[dict], part: str = "test", scale: str = "scaled", h
         "neural baseline": dict(color=SLOTS[1], marker="s"),
         "classical baseline": dict(color=SLOTS[2], marker="^"),
     }
-    seen = set()
+    seen, labels = set(), []
     for e in cost_summary(rows, part, scale, horizon):
         name = e["model"]
         base = name.split("+")[0].split("@")[0]
@@ -112,16 +112,38 @@ def plot_cost(rows: Sequence[dict], part: str = "test", scale: str = "scaled", h
         ax.errorbar(x, e["mse"], yerr=e["mse_std"], fmt=spec["marker"], color=spec["color"], markersize=8,
                     markerfacecolor="white" if hollow else spec["color"], markeredgewidth=1.5,
                     elinewidth=1, capsize=0, label=label, zorder=3)
-        ax.annotate(name, (x, e["mse"]), xytext=(6, 3), textcoords="offset points", fontsize=7, color=TEXT_2)
+        labels.append((name, x, e["mse"]))
     if any(r["model"].endswith("+shuffled") for r in rows):
         ax.errorbar([], [], fmt="o", color=SLOTS[0], markerfacecolor="white", markersize=8, markeredgewidth=1.5,
                     label="image, shuffled layout")
     ax.set_xscale("log")
-    ax.set_xlabel("training time per run (s, log scale)", color=TEXT, fontsize=10)
+    _place_labels(ax, labels)
+    ax.set_xlabel("training time per run (s, log scale; under 1 s drawn at 1 s)", color=TEXT, fontsize=10)
     ax.set_ylabel(f"{part} MSE ({scale})", color=TEXT, fontsize=10)
     ax.set_title("Accuracy against training cost (lower left is better)", color=TEXT, fontsize=10, loc="left")
-    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper right")
+    ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="upper left", bbox_to_anchor=(1.01, 1.0))
     return ax
+
+
+def _place_labels(ax, labels, size: float = 7.0) -> None:
+    """Name each point to its right, moving a label down while it would overlap one already placed."""
+    ax.autoscale_view()
+    to_px = ax.transData.transform
+    dpi_scale = ax.figure.dpi / 72
+    height = 1.3 * size * dpi_scale
+    placed = []  # (x0, x1, y0, y1) in pixels
+    for name, x, y in sorted(labels, key=lambda item: -item[2]):
+        px, py = to_px((x, y))
+        width = 0.6 * size * dpi_scale * len(name)
+        dy = 3 * dpi_scale
+        for _ in range(20):
+            box = (px + 6 * dpi_scale, px + 6 * dpi_scale + width, py + dy, py + dy + height)
+            if not any(box[0] < b[1] and b[0] < box[1] and box[2] < b[3] and b[2] < box[3] for b in placed):
+                break
+            dy -= height
+        placed.append(box)
+        ax.annotate(name, (x, y), xytext=(6, dy / dpi_scale), textcoords="offset points", fontsize=size,
+                    color=TEXT_2, va="bottom")
 
 
 __all__ = ["plot_cost", "plot_history"]

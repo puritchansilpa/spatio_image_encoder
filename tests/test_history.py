@@ -150,3 +150,23 @@ def test_command_line_history(tmp_path, capsys):
           "--history", "1,0.3"])
     out = capsys.readouterr().out
     assert "history sweep" in out and "| ridge |" in out and "0.3 (" in out
+
+
+def test_figures_draw(problem, tmp_path):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from spatio_image_encoder.plots import plot_cost, plot_history
+
+    jobs = _jobs()
+    rows = history_sweep(problem, tmp_path, jobs, fractions=(1.0, 0.3), seeds=(0,), **QUIET)
+    ax = plot_history(rows, ["simvp", "simvp+shuffled", "ridge", "seasonal_naive"])
+    assert len(ax.get_lines()) >= 4
+    plt.close("all")
+    full = [r for r in rows if r["fraction"] == 1.0]
+    ax = plot_cost(full)
+    assert {t.get_text() for t in ax.texts} >= {"simvp", "simvp+shuffled", "ridge"}
+    plt.close("all")
+    with pytest.raises(ValueError):
+        plot_history(rows, [f"m{i}" for i in range(9)])
