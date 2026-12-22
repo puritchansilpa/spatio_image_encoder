@@ -105,3 +105,11 @@ def test_command_line_xy(tmp_path, capsys):
           "--models", "seasonal_naive,ridge", "--epochs", "1"])
     out = capsys.readouterr().out
     assert "target PM2.5_Guanyuan, PM2.5_Dongsi" in out and "| ridge |" in out
+
+
+def test_wind_error_points_to_xy(tmp_path):
+    from spatio_image_encoder.datasets import find_wind_csv
+
+    write_station_pair(tmp_path, n=50)
+    with pytest.raises(FileNotFoundError, match='DATASET = "xy"'):
+        find_wind_csv(tmp_path)

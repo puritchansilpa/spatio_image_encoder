@@ -102,7 +102,14 @@ def find_wind_csv(root: str | Path = "/kaggle/input", name: str = WIND_CSV_NAME)
     if not hits:
         hits = sorted(p for p in root.rglob("*.csv") if "wind" in p.name.lower())
     if not hits:
-        raise FileNotFoundError(f"no {name!r} under {root}; add the dataset as a notebook input or pass the path")
+        found = sorted(p.name for p in root.rglob("*.csv"))[:10] if root.is_dir() else []
+        hint = ""
+        if any(f.lower() in ("x_raw.csv", "x.csv") for f in found):
+            hint = ' These look like an X/y pair: set DATASET = "xy" (load_xy).'
+        raise FileNotFoundError(
+            f"no {name!r} under {root}; add the wind dataset as a notebook input or pass the path. "
+            f"CSV files found there: {found or 'none'}.{hint}"
+        )
     return hits[0]
 
 
