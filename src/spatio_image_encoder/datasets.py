@@ -537,11 +537,169 @@ def load_air_quality(
 
 # ------------------------------------------------------------------ registry
 
-DATASETS: dict[str, Callable] = {"wind": load_wind, "appliances": load_appliances, "air_quality": load_air_quality}
+# ------------------------------------------------------------ any X / y pair
+XY_FILES = (("X_raw.csv", "X.csv", "x.csv", "X_raw.CSV"), ("y_raw.csv", "Y_raw.csv", "y.csv", "Y.csv"))
+_TIME_NAMES = {"time", "date", "datetime", "timestamp", "date_time", "time_stamp"}
+_INDEX_NAMES = {"", "unnamed: 0", "index", "no", "id"}
+_CALENDAR = ("year", "month", "day", "hour")
+_COMPASS = {d: i * 22.5 for i, d in enumerate(
+    ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"])}
+
+
+def _read_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    with open(path, newline="") as f:
+        sample = f.read(4096)
+        f.seek(0)
+        delimiter = ";" if sample.count(";") > sample.count(",") else ","
+        rows = list(csv.reader(f, delimiter=delimiter))
+    header = [h.strip().strip('"').lstrip("\ufeff") for h in rows[0]]
+    return header, [r for r in rows[1:] if any(v.strip() for v in r)]
+
+
+def _split_columns(header, rows, notes, label):
+    """Numeric columns as floats, plus a time axis (or None) from time, calendar or index columns."""
+    lower = [h.lower() for h in header]
+    time, used = None, set()
+    for i, name in enumerate(lower):
+        if name in _TIME_NAMES:
+            time, used = _parse_time([r[i] for r in rows]), {i}
+            notes.append(f"{label}: time from column {header[i]!r}")
+            break
+    if time is None and all(c in lower for c in _CALENDAR):
+        idx = [lower.index(c) for c in _CALENDAR]
+        stamps = [f"{int(float(r[idx[0]])):04d}-{int(float(r[idx[1]])):02d}-{int(float(r[idx[2]])):02d}"
+                  f"T{int(float(r[idx[3]])):02d}:00" for r in rows]
+        time, used = np.array(stamps, dtype="datetime64[m]"), set(idx)
+        notes.append(f"{label}: time from columns year, month, day, hour (dropped as variables)")
+    for i, name in enumerate(lower):
+        if name in _INDEX_NAMES and i not in used:
+            used.add(i)
+            notes.append(f"{label}: dropped index column {header[i] or '(unnamed)'!r}")
+    columns, values = [], []
+    for i, name in enumerate(header):
+        if i in used:
+            continue
+        raw = [r[i].strip().strip('"') if i < len(r) else "" for r in rows]
+        try:
+            values.append([_to_float(v) for v in raw])
+            columns.append(name)
+            continue
+        except ValueError:
+            pass
+        present = {v.upper() for v in raw if v not in ("", "nan", "NaN", "NA")}
+        if present and present <= set(_COMPASS):
+            angle = np.deg2rad([_COMPASS.get(v.upper(), np.nan) if v else np.nan for v in raw])
+            values += [list(np.sin(angle)), list(np.cos(angle))]
+            columns += [f"{name}_sin", f"{name}_cos"]
+            notes.append(f"{label}: compass column {name!r} encoded as sine and cosine")
+        else:
+            notes.append(f"{label}: dropped non-numeric column {name!r}")
+    data = np.array(values, dtype=np.float64).T if values else np.empty((len(rows), 0))
+    return columns, data, time
+
+
+def load_xy(
+    path: str | Path | None = None,
+    y_path: str | Path | None = None,
+    target: str | Sequence[str] | None = None,
+    max_missing: float = 0.5,
+    decide_fraction: float = 0.7,
+    check_leakage: bool = True,
+    name: str = "xy",
+) -> SeriesDataset:
+    """Any dataset given as two CSV files: the variables (``X``) and the target(s) (``y``).
+
+    Without paths, finds ``X_raw.csv`` / ``y_raw.csv`` (or ``X.csv`` / ``y.csv``)
+    under ``/kaggle/input``. Rows must be in time order. They are matched on
+    a shared time column if both files have one, otherwise by position (the
+    files must then have the same number of rows).
+
+    Cleaning:
+    * A ``time``/``date``/``datetime``/``timestamp`` column, or ``year``,
+      ``month``, ``day`` and ``hour`` columns, become the time axis; an index
+      column (unnamed, ``index``, ``No``) is dropped.
+    * Compass directions (``N``, ``NNE``, ...) become sine and cosine; other
+      text columns are dropped. Empty cells and ``NA`` are missing.
+    * Variables missing on more than ``max_missing`` of the first
+      ``decide_fraction`` of rows are dropped (decided on early rows only).
+
+    Args:
+        target: A column of ``y`` or a list of them (several are predicted
+            jointly); default: every column of ``y``.
+    """
+    if path is None:
+        path = find_file(XY_FILES[0])
+    if y_path is None:
+        y_path = find_file(XY_FILES[1], (Path(path).parent,) if path is not None else ()) or find_file(XY_FILES[1])
+    if path is None or y_path is None:
+        raise FileNotFoundError(f"no {XY_FILES[0][0]} and {XY_FILES[1][0]} under /kaggle/input; pass path and y_path")
+    path, y_path = Path(path), Path(y_path)
+    notes = [f"files {path.name} and {y_path.name}"]
+    x_cols, x, x_time = _split_columns(*_read_table(path), notes, "X")
+    y_cols, y, y_time = _split_columns(*_read_table(y_path), notes, "y")
+    if not y_cols:
+        raise ValueError(f"{y_path} has no numeric column")
+
+    if x_time is not None and y_time is not None:
+        common, xi, yi = np.intersect1d(x_time, y_time, return_indices=True)
+        if len(common) < max(len(x_time), len(y_time)):
+            notes.append(f"matched {len(common)} rows on time ({len(x_time)} in X, {len(y_time)} in y)")
+        x, y, time = x[xi], y[yi], common
+    else:
+        if len(x) != len(y):
+            raise ValueError(f"{path.name} has {len(x)} rows and {y_path.name} {len(y)}, and no shared time column")
+        time = x_time if x_time is not None else y_time
+        if time is None:
+            time = np.arange(len(x))
+            notes.append("no time column: rows are taken to be equally spaced and in order")
+    if time.dtype.kind == "M" and len(time) > 1 and np.any(np.diff(time) <= np.timedelta64(0)):
+        raise ValueError("time is not strictly increasing; sort the files and remove duplicate times")
+
+    wanted = [target] if isinstance(target, str) else list(target) if target is not None else list(y_cols)
+    missing = [t for t in wanted if t not in y_cols]
+    if missing:
+        raise ValueError(f"target {missing} not in {y_path.name}; its columns are {y_cols}")
+    y = y[:, [y_cols.index(t) for t in wanted]]
+    overlap = [c for c in x_cols if c in wanted]
+    if overlap:
+        keep = [i for i, c in enumerate(x_cols) if c not in overlap]
+        x, x_cols = x[:, keep], [x_cols[i] for i in keep]
+        notes.append(f"dropped {overlap} from X: they are the target")
+
+    decide = max(1, int(len(x) * decide_fraction))
+    x, x_cols, dropped = _drop_mostly_missing(x, x_cols, max_missing, decide)
+    if dropped:
+        notes.append(f"dropped {len(dropped)} variables missing on > {max_missing:.0%} of the first "
+                     f"{decide_fraction:.0%} of rows: {dropped}")
+    constant = [c for c, col in zip(x_cols, x.T) if np.nanstd(col[:decide]) == 0]
+    if constant:
+        keep = [i for i, c in enumerate(x_cols) if c not in constant]
+        x, x_cols = x[:, keep], [x_cols[i] for i in keep]
+        notes.append(f"dropped {len(constant)} constant variables: {constant}")
+    if time.dtype.kind == "M" and len(time) > 1:
+        steps = np.diff(time)
+        step = steps.min()
+        irregular = float((steps != step).mean())
+        step_text = str(step.astype("timedelta64[m]")).replace(" minutes", " min")
+        if irregular:
+            notes.append(f"{irregular:.1%} of steps are longer than {step_text} (gaps are not filled)")
+    else:
+        step_text = "row"
+    if y.shape[1] == 1:
+        y = y[:, 0]
+    return SeriesDataset(
+        name=name, x=x, y=y, columns=x_cols, time=time, target=", ".join(wanted), check_leakage=check_leakage,
+        step=step_text, notes=notes,
+    )
+
+
+DATASETS: dict[str, Callable] = {
+    "wind": load_wind, "appliances": load_appliances, "air_quality": load_air_quality, "xy": load_xy,
+}
 
 
 def load_dataset(name: str, path: str | Path | None = None, **kwargs):
-    """Load ``"wind"``, ``"appliances"`` or ``"air_quality"``.
+    """Load ``"wind"``, ``"appliances"``, ``"air_quality"`` or ``"xy"`` (any ``X_raw.csv`` + ``y_raw.csv`` pair).
 
     The result has ``x``, ``y``, ``check_leakage`` and ``summary()`` whatever
     the dataset, so notebooks can switch with one setting.
@@ -567,4 +725,5 @@ __all__ = [
     "load_appliances",
     "load_dataset",
     "load_wind",
+    "load_xy",
 ]

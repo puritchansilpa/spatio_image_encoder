@@ -373,7 +373,7 @@ def layout_control_table(rows: Sequence[dict], part: str = "test", scale: str = 
 # --------------------------------------------------------------------- CLI
 
 
-REAL_DATASETS = ("wind", "appliances", "air_quality")
+REAL_DATASETS = ("wind", "appliances", "air_quality", "xy")
 
 
 def _load(args) -> tuple[np.ndarray, np.ndarray, bool]:
@@ -383,7 +383,8 @@ def _load(args) -> tuple[np.ndarray, np.ndarray, bool]:
         options = {
             "wind": {"exog": args.exog or "speed"},
             "appliances": {"freq": args.freq},
-            "air_quality": {"target": args.target, "exog": args.exog or "all"},
+            "air_quality": {"target": args.target or "CO(GT)", "exog": args.exog or "all"},
+            "xy": {"y_path": args.y_csv, "target": args.target.split(",") if args.target else None},
         }[args.dataset]
         data = load_dataset(args.dataset, args.csv, **options)
         print(data.summary())
@@ -400,7 +401,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--csv", help="data file (default: search /kaggle/input, then download for the UCI sets)")
     p.add_argument("--exog", help="wind: speed (default) or speed+power; air_quality: all (default) or sensors")
     p.add_argument("--freq", default="10min", help="appliances: 10min or 1h")
-    p.add_argument("--target", default="CO(GT)", help="air_quality target column")
+    p.add_argument("--target", help="air_quality: target column (default CO(GT)); xy: y column(s), comma list "
+                                    "(default: every column)")
+    p.add_argument("--y-csv", help="xy: the y file (default: y_raw.csv next to --csv, or under /kaggle/input)")
     p.add_argument("--n-steps", type=int, default=8000, help="length of a synthetic series")
     p.add_argument("--out", required=True)
     p.add_argument("--seeds", type=int, default=5)
