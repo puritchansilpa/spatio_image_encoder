@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .experiment import Job, read_results, run_experiment
+from .experiment import Job, ResultRows, read_results, run_experiment
 from .tuning import TuningProblem
 from .windows import ChronologicalSplit
 
@@ -79,6 +79,7 @@ def history_sweep(
     max_hours: float | None = None,
     dataset: str = "",
     save_predictions: bool = False,
+    wait: bool = True,
     log: Callable[[str], None] = print,
 ) -> list[dict]:
     """Run every job on every history fraction and seed; resumable.
@@ -114,21 +115,27 @@ def history_sweep(
         log(f"fraction {f:g}: {short.split.train_end} training rows, {len(ends['train'])} training windows")
 
     started = time.perf_counter()
-    for seed in seeds:
-        for f in fractions:
-            left = None
-            if max_hours is not None:
-                left = max_hours - (time.perf_counter() - started) / 3600
-                if left <= 0:
-                    log("stopping: max_hours reached")
-                    return read_sweep(out, fractions, full_dir)
-            rows = run_experiment(problems[f], folders[f], jobs, seeds=[seed], max_hours=left, dataset=dataset,
-                                  save_predictions=save_predictions, reference=reference, log=log)
-            done = {(r["model"], r["seed"]) for r in rows}
-            if any((j.label, seed) not in done for j in jobs):
-                log(f"stopping: fraction {f:g} seed {seed} is not finished (max_hours)")
-                return read_sweep(out, fractions, full_dir)
-    return read_sweep(out, fractions, full_dir)
+    # first pass: skip runs another process holds; second pass (wait): wait for them
+    for waiting in ((False, True) if wait else (False,)):
+        for seed in seeds:
+            for f in fractions:
+                left = None
+                if max_hours is not None:
+                    left = max_hours - (time.perf_counter() - started) / 3600
+                    if left <= 0:
+                        log("stopping: max_hours reached")
+                        stopped = ResultRows(read_sweep(out, fractions, full_dir))
+                        stopped.out_of_time = True
+                        return stopped
+                rows = run_experiment(problems[f], folders[f], jobs, seeds=[seed], max_hours=left, dataset=dataset,
+                                      save_predictions=save_predictions, reference=reference, log=log,
+                                      wait=waiting)
+                if rows.out_of_time:
+                    log(f"stopping: fraction {f:g} seed {seed} is not finished (max_hours)")
+                    stopped = ResultRows(read_sweep(out, fractions, full_dir))
+                    stopped.out_of_time = True
+                    return stopped
+    return ResultRows(read_sweep(out, fractions, full_dir))
 
 
 def read_sweep(out_dir: str | Path, fractions: Sequence[float] = DEFAULT_FRACTIONS,

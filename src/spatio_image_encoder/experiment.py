@@ -34,6 +34,7 @@ from typing import Any
 import numpy as np
 
 from .benchmarks.base import Forecaster
+from .coordination import Claims, locked
 from .benchmarks.metrics import evaluate, forecast_errors
 from .config import EncoderConfig, LayoutConfig, RenderConfig
 from .tuning import SEARCH_SPACES, Selection, TuningProblem, build_model, encoder_params
@@ -189,7 +190,9 @@ def run_experiment(
     dataset: str = "",
     log: Callable[[str], None] = print,
     reference: tuple[np.ndarray, np.ndarray] | None = None,
-) -> list[dict]:
+    wait: bool = True,
+    poll_seconds: float = 30.0,
+) -> ResultRows:
     """Train every job once per seed, appending results as each run ends; resumable.
 
     Args:
@@ -216,6 +219,15 @@ def run_experiment(
     ``predict_seconds`` and ``n_windows`` per part, ``peak_gpu_mb`` (peak
     allocated during fit and predict, data included) and ``device``.
 
+    Several processes may share ``out_dir`` (one per GPU): each run is
+    claimed before it starts, so none runs twice, and a claim whose process
+    died is free again.
+
+    Args (sharing):
+        wait: When the only runs left are being run by another process, wait
+            for them (and take over any whose process dies). With
+            ``wait=False`` return at once.
+
     Returns:
         All rows in ``results.csv``, earlier sessions' included.
     """
@@ -225,12 +237,13 @@ def run_experiment(
     (out / "predictions").mkdir(parents=True, exist_ok=True)
     meta_path, results_path = out / "experiment.json", out / "results.csv"
     fingerprint = _fingerprint(problem)
-    if meta_path.exists():
-        stored = json.loads(meta_path.read_text())
-        if stored.get("fingerprint") != fingerprint:
-            raise ValueError(f"{out} holds results from a different data, split or encoder; use another out_dir")
-    else:
-        meta_path.write_text(json.dumps({"fingerprint": fingerprint, **_describe(problem)}, indent=1, default=str))
+    with locked(meta_path):
+        if meta_path.exists():
+            stored = json.loads(meta_path.read_text())
+            if stored.get("fingerprint") != fingerprint:
+                raise ValueError(f"{out} holds results from a different data, split or encoder; use another out_dir")
+        else:
+            meta_path.write_text(json.dumps({"fingerprint": fingerprint, **_describe(problem)}, indent=1, default=str))
 
     labels = [j.label for j in jobs]
     if len(set(labels)) != len(labels):
@@ -247,55 +260,103 @@ def run_experiment(
     log(f"{len(plan) - len(todo)} of {len(plan)} runs already in {results_path}; {len(todo)} to go")
     started = time.perf_counter()
     device = _device_name()
+    claims = Claims(out / "claims")
+    out_of_time, waiting_logged, count = False, False, 0
 
-    for i, (job, seed) in enumerate(todo, 1):
-        if max_hours is not None:
-            estimate = float(np.mean(durations[job.label])) if job.label in durations else 0.0
-            if time.perf_counter() - started + estimate > max_hours * 3600:
-                log(f"stopping: {job.label} seed {seed} (~{estimate / 60:.0f} min) would pass max_hours={max_hours}")
-                break
-        data = problem.data(job.encoder, job.layout, job.shuffle_seed)
-        model = job.model.clone(seed)
-        _reset_peak()
-        t0 = time.perf_counter()
-        model.fit(data)
-        seconds = time.perf_counter() - t0
-        history = getattr(model, "history_", None)
-        try:
-            n_parameters = int(model.n_parameters)
-        except (AttributeError, RuntimeError):
-            n_parameters = None
-        meta = {
-            "dataset": dataset, "model": job.label, "layout": job.layout, "seed": seed,
-            "uses_exog": model.uses_exog and job.encoder.get("enc.exog", "on") != "off", "n_parameters": n_parameters, "fit_seconds": round(seconds, 2),
-            "best_epoch": None if history is None else history.best_epoch,
-            "epochs": None if history is None else len(history.val_loss) or None, "device": device,
-        }
-        rows, preds = [], {}
-        for part in parts:
-            t1 = time.perf_counter()
-            pred = model.predict(data, part)
-            cost = {"predict_seconds": round(time.perf_counter() - t1, 4), "n_windows": len(data.ends[part])}
-            preds[part] = pred
-            scored = evaluate(pred, data, part)
-            if reference is not None:
-                scored += _reference_errors(pred, data, part, reference)
-            rows += [{**meta, **cost, **r} for r in scored]
-        peak = _peak_mb()
-        for r in rows:
-            r["peak_gpu_mb"] = peak
+    def key(job, seed) -> str:
+        return f"{job.label}__seed{seed}"
+
+    while todo and not out_of_time:
+        skipped = []
+        for job, seed in todo:
+            if max_hours is not None:
+                estimate = float(np.mean(durations[job.label])) if job.label in durations else 0.0
+                if time.perf_counter() - started + estimate > max_hours * 3600:
+                    log(f"stopping: {job.label} seed {seed} (~{estimate / 60:.0f} min) would pass max_hours={max_hours}")
+                    out_of_time = True
+                    break
+            if not claims.claim(key(job, seed)):
+                skipped.append((job, seed))
+                continue
+            try:
+                if (job.label, seed) in {(r["model"], r["seed"]) for r in read_results(results_path)}:
+                    continue  # finished by another process meanwhile
+                count += 1
+                seconds = _run_one(problem, job, seed, parts, reference, dataset, device, results_path, out,
+                                   save_predictions, count, len(todo), log)
+                durations.setdefault(job.label, []).append(seconds)
+            finally:
+                claims.release(key(job, seed))
+        done = {(r["model"], r["seed"]) for r in read_results(results_path)}
+        todo = [(j, s) for j, s in plan if (j.label, s) not in done]
+        if not todo or out_of_time or not skipped:
+            break
+        if not wait:
+            log(f"{len(todo)} runs are being run by another process; going on")
+            break
+        if max_hours is not None and time.perf_counter() - started > max_hours * 3600:
+            out_of_time = True
+            break
+        if not waiting_logged:
+            log(f"waiting for {len(todo)} runs held by another process")
+            waiting_logged = True
+        time.sleep(poll_seconds)
+    rows = ResultRows(read_results(results_path))
+    rows.out_of_time = out_of_time
+    return rows
+
+
+class ResultRows(list):
+    """The rows of ``results.csv``; ``out_of_time`` is True if ``max_hours`` stopped the call early."""
+
+    out_of_time = False
+
+
+def _run_one(problem, job, seed, parts, reference, dataset, device, results_path, out, save_predictions,
+             i, n_todo, log) -> float:
+    """Fit and score one (job, seed), append its rows; returns the fit time in seconds."""
+    data = problem.data(job.encoder, job.layout, job.shuffle_seed)
+    model = job.model.clone(seed)
+    _reset_peak()
+    t0 = time.perf_counter()
+    model.fit(data)
+    seconds = time.perf_counter() - t0
+    history = getattr(model, "history_", None)
+    try:
+        n_parameters = int(model.n_parameters)
+    except (AttributeError, RuntimeError):
+        n_parameters = None
+    meta = {
+        "dataset": dataset, "model": job.label, "layout": job.layout, "seed": seed,
+        "uses_exog": model.uses_exog and job.encoder.get("enc.exog", "on") != "off", "n_parameters": n_parameters, "fit_seconds": round(seconds, 2),
+        "best_epoch": None if history is None else history.best_epoch,
+        "epochs": None if history is None else len(history.val_loss) or None, "device": device,
+    }
+    rows, preds = [], {}
+    for part in parts:
+        t1 = time.perf_counter()
+        pred = model.predict(data, part)
+        cost = {"predict_seconds": round(time.perf_counter() - t1, 4), "n_windows": len(data.ends[part])}
+        preds[part] = pred
+        scored = evaluate(pred, data, part)
+        if reference is not None:
+            scored += _reference_errors(pred, data, part, reference)
+        rows += [{**meta, **cost, **r} for r in scored]
+    peak = _peak_mb()
+    for r in rows:
+        r["peak_gpu_mb"] = peak
+    with locked(results_path):
         _append(results_path, rows)
-        if save_predictions:
-            np.savez_compressed(
-                out / "predictions" / f"{_safe(job.label)}__seed{seed}.npz",
-                **{f"pred_{p}": v for p, v in preds.items()}, **{f"ends_{p}": data.ends[p] for p in parts},
-            )
-        durations.setdefault(job.label, []).append(seconds)
-        score = next(r["mse"] for r in rows if r["part"] == parts[-1] and r["scale"] == "scaled" and r["horizon"] == "all")
-        log(f"[{i}/{len(todo)}] {job.label:22s} seed {seed}  {parts[-1]} MSE {score:.4f}  {seconds:.0f}s")
-        del model
-        _free_gpu()
-    return read_results(results_path)
+    if save_predictions:
+        np.savez_compressed(
+            out / "predictions" / f"{_safe(job.label)}__seed{seed}.npz",
+            **{f"pred_{p}": v for p, v in preds.items()}, **{f"ends_{p}": data.ends[p] for p in parts},
+        )
+    score = next(r["mse"] for r in rows if r["part"] == parts[-1] and r["scale"] == "scaled" and r["horizon"] == "all")
+    log(f"[{i}/{n_todo}] {job.label:22s} seed {seed}  {parts[-1]} MSE {score:.4f}  {seconds:.0f}s")
+    del model
+    _free_gpu()
+    return seconds
 
 
 def _reference_errors(pred_scaled, data, part, reference) -> list[dict]:

@@ -270,6 +270,13 @@ The order puts early results first:
 
 Results go to `default/` or `tuned/`, so runs on default and tuned settings never mix.
 
+**Two GPUs** (Kaggle "GPU T4 x2"): `run_campaign(..., workers="auto")`, which is the notebook's default `WORKERS`, starts one process per GPU on the same folder. They split the work instead of splitting each batch: the models are small, so splitting a batch across two GPUs gains little.
+- Each Optuna trial, benchmark run, history run, ablation run and best-trial re-run is claimed before it starts, so none runs twice. The claim of a process that has died is free again.
+- Two workers stop together at a study's trial budget.
+- The other backbones' studies wait for the SimVP study, whose encoder settings they reuse. The baseline studies run in the meantime.
+- The best-trial re-runs are saved one by one, in `tuning/reruns/`, so they resume after a stop.
+- The logs are prefixed `[gpu0]` / `[gpu1]`. They are also written to `workers/gpu<i>.log`.
+
 Install (Python 3.10+):
 
 ```bash

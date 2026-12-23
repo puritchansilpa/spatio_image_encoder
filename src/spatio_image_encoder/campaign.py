@@ -41,6 +41,7 @@ import numpy as np
 
 from .ablation import GROUPS, ablation_jobs, ablation_plan, ablation_table
 from .config import EncoderConfig, LayoutConfig
+from .coordination import locked
 from .experiment import IMAGE_BACKBONES, cost_table, default_jobs, layout_control_table, read_results, run_experiment
 from .history import DEFAULT_FRACTIONS, history_sweep, history_table, layout_gap_by_history, read_sweep
 from .tuning import (
@@ -54,6 +55,7 @@ from .tuning import (
     rerun_top,
     reuse,
     save_selections,
+    study_progress,
     top_trials,
     tune,
 )
@@ -144,6 +146,7 @@ def run_campaign(
     dataset: str = "",
     max_hours: float | None = None,
     log: Callable[[str], None] = print,
+    workers: int | str = 1,
 ) -> CampaignStatus:
     """Run the chosen ``tasks`` for one dataset, resuming from ``out_dir``.
 
@@ -155,6 +158,9 @@ def run_campaign(
         encoder: Encoder without tuning (default: t-SNE on |correlation|, 32x32).
             With ``tune`` the layout tuning replaces it.
         max_hours: Session budget; every task stops cleanly before it.
+        workers: Processes, one per GPU (``"auto"``: one per visible GPU). They
+            share ``out_dir``: trials, runs and re-runs are claimed so none runs
+            twice. 1 runs here, in this process.
 
     Returns:
         ``CampaignStatus``. Call again with the same arguments to continue.
@@ -164,6 +170,12 @@ def run_campaign(
     unknown = set(tasks) - set(TASKS)
     if unknown:
         raise ValueError(f"unknown tasks {sorted(unknown)}; choose from {TASKS}")
+    n_workers = gpu_count() if workers == "auto" else int(workers)
+    if n_workers > 1:
+        return _run_workers(n_workers, log, dict(
+            x_exog=np.asarray(x_exog), y=np.asarray(y), spec=spec, split=split, out_dir=str(out_dir),
+            tasks=tuple(tasks), settings=settings, encoder=encoder, check_leakage=check_leakage, dataset=dataset,
+            max_hours=max_hours))
     s = settings or CampaignSettings()
     train = s.train or TrainConfig()
     out = Path(out_dir)
@@ -206,66 +218,151 @@ def run_campaign(
         bench_dir = root / "benchmark"
         seeds = list(s.seeds)
 
-        def benchmark(step_seeds) -> bool:
-            rows = run_experiment(problem, bench_dir, jobs, seeds=step_seeds, max_hours=left(), dataset=dataset, log=log)
+        def benchmark(step_seeds, wait: bool) -> bool:
+            rows = run_experiment(problem, bench_dir, jobs, seeds=step_seeds, max_hours=left(), dataset=dataset,
+                                  log=log, wait=wait)
+            if rows.out_of_time:
+                raise _OutOfTime
             done = {(r["model"], r["seed"]) for r in rows}
             return all((j.label, seed) in done for j in jobs for seed in step_seeds)
 
+        def history(wait: bool) -> bool:
+            rows = history_sweep(problem, root / "history", jobs, fractions=s.history_fractions,
+                                 seeds=s.history_seeds, full_dir=bench_dir, max_hours=left(), dataset=dataset,
+                                 log=log, wait=wait)
+            if rows.out_of_time:
+                raise _OutOfTime
+            done = {(r["model"], r["seed"], r["fraction"]) for r in rows}
+            return all((j.label, seed, f) in done for j in jobs for seed in s.history_seeds
+                       for f in s.history_fractions)
+
+        ablation_setup = {}
+
+        def ablation(wait: bool) -> bool:
+            if not ablation_setup:
+                reference = base
+                if selections:
+                    chosen = {sel.model: sel for sel in selections if sel.layout == "similarity"}
+                    if s.encoder_from in chosen:
+                        reference = encoder_config(base, encoder_params(chosen[s.encoder_from]))
+                plan = ablation_plan(reference, problem.n_exog, groups=s.ablation_groups, names=s.ablation_names)
+                log(plan.summary())
+                params = {sel.model: sel.params for sel in selections or [] if sel.layout == "similarity"}
+                ablation_setup["problem"] = TuningProblem(x_exog, y, spec, split, reference,
+                                                          check_leakage=check_leakage)
+                ablation_setup["jobs"] = ablation_jobs(plan, s.ablation_backbones, train, model_params=params)
+            abl_jobs = ablation_setup["jobs"]
+            rows = run_experiment(ablation_setup["problem"], root / "ablation", abl_jobs,
+                                  seeds=list(s.ablation_seeds), max_hours=left(), dataset=dataset, log=log, wait=wait)
+            if rows.out_of_time:
+                raise _OutOfTime
+            done = {(r["model"], r["seed"]) for r in rows}
+            return all((j.label, seed) in done for j in abl_jobs for seed in s.ablation_seeds)
+
+        # (task, heading, step) in priority order; a step skips runs another worker holds
+        steps = []
         if "benchmark" in tasks:
-            log(f"\n=== benchmark: seed {seeds[0]}")
-            if not benchmark(seeds[:1]):
-                state["benchmark"] = "incomplete"
-                return finish()
+            steps.append(("benchmark", f"benchmark: seed {seeds[0]}", lambda w: benchmark(seeds[:1], w)))
             shared = [seed for seed in s.history_seeds if seed in seeds]
             if "history" in tasks and shared:
-                log(f"\n=== benchmark: seeds {shared} (shared with the history sweep)")
-                if not benchmark(shared):
-                    state["benchmark"] = "incomplete"
-                    return finish()
-
+                steps.append(("benchmark", f"benchmark: seeds {shared} (shared with the history sweep)",
+                              lambda w: benchmark(shared, w)))
         if "history" in tasks:
-            log("\n=== history sweep")
-            rows = history_sweep(problem, root / "history", jobs, fractions=s.history_fractions,
-                                 seeds=s.history_seeds, full_dir=bench_dir, max_hours=left(), dataset=dataset, log=log)
-            done = {(r["model"], r["seed"], r["fraction"]) for r in rows}
-            complete = all((j.label, seed, f) in done for j in jobs for seed in s.history_seeds
-                           for f in s.history_fractions)
-            state["history"] = "done" if complete else "incomplete"
-            if not complete:
-                return finish()
-
+            steps.append(("history", "history sweep", history))
         if "ablation" in tasks:
-            log("\n=== ablations")
-            reference = base
-            if selections:
-                chosen = {sel.model: sel for sel in selections if sel.layout == "similarity"}
-                if s.encoder_from in chosen:
-                    reference = encoder_config(base, encoder_params(chosen[s.encoder_from]))
-            ablation_problem = TuningProblem(x_exog, y, spec, split, reference, check_leakage=check_leakage)
-            plan = ablation_plan(reference, problem.n_exog, groups=s.ablation_groups, names=s.ablation_names)
-            log(plan.summary())
-            params = {sel.model: sel.params for sel in selections or [] if sel.layout == "similarity"}
-            abl_jobs = ablation_jobs(plan, s.ablation_backbones, train, model_params=params)
-            rows = run_experiment(ablation_problem, root / "ablation", abl_jobs, seeds=list(s.ablation_seeds),
-                                  max_hours=left(), dataset=dataset, log=log)
-            done = {(r["model"], r["seed"]) for r in rows}
-            complete = all((j.label, seed) in done for j in abl_jobs for seed in s.ablation_seeds)
-            state["ablation"] = "done" if complete else "incomplete"
-            if not complete:
-                return finish()
-
+            steps.append(("ablation", "ablations", ablation))
         if "benchmark" in tasks:
-            log(f"\n=== benchmark: all seeds {seeds}")
-            state["benchmark"] = "done" if benchmark(seeds) else "incomplete"
+            steps.append(("benchmark", f"benchmark: all seeds {seeds}", lambda w: benchmark(seeds, w)))
+
+        complete = {}
+        for task, heading, step in steps:
+            log(f"\n=== {heading}")
+            complete[task] = step(False)
+        unfinished = [task for task in TASKS if complete.get(task) is False]
+        if unfinished:
+            log(f"\n=== waiting for runs held by other workers: {unfinished}")
+            final = {task: step for task, _, step in steps}  # the last step of each task covers all its runs
+            for task in unfinished:
+                complete[task] = final[task](True)
+        for task, ok in complete.items():
+            state[task] = "done" if ok else "incomplete"
     except _OutOfTime:
-        for task, value in state.items():
-            if value == "waiting":
-                state[task] = "incomplete"
         log("stopping: max_hours reached")
     for task, value in state.items():
         if value == "waiting":
             state[task] = "incomplete"
     return finish()
+
+
+def gpu_count() -> int:
+    """Visible GPUs (1 if none or unknown)."""
+    try:
+        import torch
+
+        return max(1, torch.cuda.device_count())
+    except Exception:  # noqa: BLE001 - no torch or no driver
+        return 1
+
+
+def _run_workers(n: int, log, args: dict) -> CampaignStatus:
+    """Start ``n`` worker processes (one GPU each) on the same campaign and wait for them."""
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    folder = Path(args["out_dir"]) / "workers"
+    folder.mkdir(parents=True, exist_ok=True)
+    args_path = folder / "args.pkl"
+    args_path.write_bytes(pickle.dumps(args))
+    threads = max(1, (os.cpu_count() or n) // n)
+    log(f"starting {n} workers, one per GPU, {threads} CPU threads each; logs also in {folder}")
+    procs, readers = [], []
+    try:
+        for i in range(n):
+            env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(i), "OMP_NUM_THREADS": str(threads),
+                   "PYTHONUNBUFFERED": "1"}
+            status_path = folder / f"status{i}.json"
+            status_path.unlink(missing_ok=True)
+            proc = subprocess.Popen([sys.executable, "-m", "spatio_image_encoder._worker", str(args_path),
+                                     str(status_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, bufsize=1)
+            procs.append(proc)
+
+            def relay(proc=proc, i=i):
+                with open(folder / f"gpu{i}.log", "a") as f:
+                    for line in proc.stdout:
+                        f.write(line)
+                        f.flush()
+                        log(f"[gpu{i}] {line.rstrip()}")
+
+            reader = threading.Thread(target=relay, daemon=True)
+            reader.start()
+            readers.append(reader)
+            time.sleep(2)  # the first worker takes the layout lock first
+        codes = [p.wait() for p in procs]
+        for reader in readers:
+            reader.join(timeout=10)
+    except BaseException:
+        for p in procs:
+            p.terminate()
+        raise
+    statuses = []
+    for i, code in enumerate(codes):
+        path = folder / f"status{i}.json"
+        if path.exists():
+            statuses.append(json.loads(path.read_text()))
+        else:
+            log(f"worker {i} ended with exit code {code} and no status (see {folder / f'gpu{i}.log'})")
+    if not statuses:
+        raise RuntimeError(f"every worker failed; see the logs in {folder}")
+    state = {}
+    for task in TASKS:
+        values = [st["state"][task] for st in statuses]
+        state[task] = "done" if "done" in values else ("incomplete" if "incomplete" in values else values[0])
+    status = CampaignStatus(Path(statuses[0]["root"]), state, max(st["hours"] for st in statuses))
+    log("\n" + status.summary())
+    return status
 
 
 def _default_encoder(resolution: int = 32) -> EncoderConfig:
@@ -276,21 +373,26 @@ def _default_encoder(resolution: int = 32) -> EncoderConfig:
 
 
 def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leakage: bool, may_run: bool,
-          left, log) -> tuple[EncoderConfig, list | None]:
-    """Layout tuning, studies and selection; returns the tuned encoder and selections (None if unfinished)."""
+          left, log, poll_seconds: float = 30.0) -> tuple[EncoderConfig, list | None]:
+    """Layout tuning, studies and selection; returns the tuned encoder and selections (None if unfinished).
+
+    Several workers may run this at once: they share the studies' trials and
+    the re-runs, and wait for each other where a step needs another's result.
+    """
     from .layout_quality import tune_layout
 
     folder.mkdir(parents=True, exist_ok=True)
     layout_path, selections_path = folder / "layout.pkl", folder / "selections.json"
-    if layout_path.exists():
-        base, resolutions = pickle.loads(layout_path.read_bytes())
-    else:
-        log("\n=== tuning: layout (training rows only, no model)")
-        result = tune_layout(np.asarray(x_exog)[: split.train_end],
-                             EncoderConfig(layout=LayoutConfig(method="tsne", metric="abs_correlation")))
-        log(result.summary())
-        base, resolutions = result.config, candidate_resolutions(result, k=2)
-        layout_path.write_bytes(pickle.dumps((base, resolutions)))
+    with locked(layout_path):  # one worker fits the layout, the others load it
+        if layout_path.exists():
+            base, resolutions = pickle.loads(layout_path.read_bytes())
+        else:
+            log("\n=== tuning: layout (training rows only, no model)")
+            result = tune_layout(np.asarray(x_exog)[: split.train_end],
+                                 EncoderConfig(layout=LayoutConfig(method="tsne", metric="abs_correlation")))
+            log(result.summary())
+            base, resolutions = result.config, candidate_resolutions(result, k=2)
+            layout_path.write_bytes(pickle.dumps((base, resolutions)))
     if selections_path.exists():
         return base, load_selections(selections_path)
     if not may_run:
@@ -307,43 +409,83 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
     if not s.baselines:
         order = [m for m in order if m in IMAGE_MODELS]
 
-    studies, fixed = {}, {}
-    for name in order:
-        hours = left()
-        log(f"\n=== tuning: {name} ({trials[name]} trials)")
-        study = tune(name, problem, n_trials=trials[name], storage=storage,
-                     timeout=None if hours is None else hours * 3600,
-                     train=None if name in ("ridge", "lightgbm") else s.search_train,
-                     fixed=fixed if (name in IMAGE_MODELS and name != s.encoder_from) else None)
-        finished = len(study.get_trials(deepcopy=False, states=(
-            optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED, optuna.trial.TrialState.FAIL)))
-        best = study.best_value if top_trials(study, 1) else math.nan
-        log(f"{name}: {finished}/{trials[name]} trials, best val MSE {best:.4f}")
-        if finished < trials[name]:
-            return base, None
-        studies[name] = study
-        if name == s.encoder_from and top_trials(study, 1):
-            fixed = encoder_params(top_trials(study, 1)[0].params)
-            log(f"encoder settings for the other backbones: {fixed}")
+    def search_train(name):
+        return None if name in ("ridge", "lightgbm") else s.search_train
+
+    # studies: run each until its budget is taken; a backbone that reuses the encoder
+    # settings waits until the encoder study is finished (other studies run meanwhile)
+    studies, fixed, announced, waiting_logged = {}, None, set(), False
+    while len(studies) < len(order):
+        progressed, waiting = False, False
+        for name in order:
+            if name in studies:
+                continue
+            dependent = name in IMAGE_MODELS and name != s.encoder_from and s.encoder_from in order
+            if dependent and s.encoder_from not in studies:
+                waiting = True
+                continue
+            hours = left()
+            if name not in announced:
+                log(f"\n=== tuning: {name} ({trials[name]} trials)")
+                announced.add(name)
+            study = tune(name, problem, n_trials=trials[name], storage=storage,
+                         timeout=None if hours is None else hours * 3600, train=search_train(name),
+                         fixed=(fixed or {}) if dependent else None)
+            finished, running = study_progress(study)
+            if finished >= trials[name] and not running:
+                best = study.best_value if top_trials(study, 1) else math.nan
+                log(f"{name}: {finished}/{trials[name]} trials, best val MSE {best:.4f}")
+                studies[name] = study
+                progressed = True
+                if name == s.encoder_from and top_trials(study, 1):
+                    fixed = encoder_params(top_trials(study, 1)[0].params)
+                    log(f"encoder settings for the other backbones: {fixed}")
+            elif finished + running >= trials[name]:
+                waiting = True  # another worker is finishing the last trials
+            else:
+                log(f"{name}: {finished}/{trials[name]} trials (max_hours)")
+                return base, None
+        if len(studies) < len(order) and waiting and not progressed:
+            left()
+            if not waiting_logged:
+                log("waiting for trials running in another worker")
+                waiting_logged = True
+            time.sleep(poll_seconds)
 
     log("\n=== tuning: re-running the best trials")
-    selections = []
-    for name, study in studies.items():
-        if not top_trials(study, 1):
-            continue
-        left()
-        train = None if name in ("ridge", "lightgbm") else s.search_train
-        selection = rerun_top(study, problem, k=s.top_k, seeds=tuple(s.rerun_seeds), train=train)
-        selections.append(selection)
-        log(selection.summary())
-        if s.shuffled and name in IMAGE_MODELS:
-            selections.append(rerun_top(study, problem, k=s.top_k, seeds=tuple(s.rerun_seeds), train=train,
-                                        layout="shuffled"))
+    groups = []
+    for name in order:
+        if top_trials(studies[name], 1):
+            groups.append((name, None))
+            if s.shuffled and name in IMAGE_MODELS:
+                groups.append((name, "shuffled"))
+    reruns, waiting_logged = {}, False
+    while len(reruns) < len(groups):
+        progressed = False
+        for name, layout in groups:
+            if (name, layout) in reruns:
+                continue
+            selection = rerun_top(studies[name], problem, k=s.top_k, seeds=tuple(s.rerun_seeds),
+                                  train=search_train(name), layout=layout, store=folder / "reruns",
+                                  before_each=left)
+            if selection is not None:
+                reruns[(name, layout)] = selection
+                progressed = True
+                if layout is None:
+                    log(selection.summary())
+        if len(reruns) < len(groups) and not progressed:
+            left()
+            if not waiting_logged:
+                log("waiting for re-runs in another worker")
+                waiting_logged = True
+            time.sleep(poll_seconds)
+    selections = [reruns[g] for g in groups]
     by_label = {sel.label: sel for sel in selections}
     for control, parent in s.controls.items():
         if parent in by_label:
             selections.append(reuse(by_label[parent], control))
-    save_selections(selections_path, selections)
+    with locked(selections_path):
+        save_selections(selections_path, selections)
     log(f"saved {[sel.label for sel in selections]} to {selections_path}")
     return base, selections
 
@@ -448,6 +590,7 @@ __all__ = [
     "CampaignStatus",
     "campaign_plan",
     "campaign_report",
+    "gpu_count",
     "run_campaign",
     "save_status",
 ]

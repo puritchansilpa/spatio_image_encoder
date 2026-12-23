@@ -32,8 +32,12 @@ Needs ``optuna`` (``pip install -e ".[tuning]"``); the neural models need torch.
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
 import math
+import os
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -49,6 +53,7 @@ from .benchmarks.data import BenchmarkData, make_benchmark_data
 from .benchmarks.metrics import evaluate
 from .benchmarks.runner import run_benchmark
 from .config import EncoderConfig, LayoutConfig
+from .coordination import Claims, alive, locked, owner_id
 from .encoder import SpatialTimeSeriesEncoder
 from .pipeline import PreparedData, prepare_data, shuffled_layout
 from .windows import ChronologicalSplit, WindowSpec
@@ -535,7 +540,10 @@ def tune(
     keeping about a third at each rung), so most poor trials stop after a
     few epochs; pass ``optuna.pruners.MedianPruner()`` for a gentler one.
     ``fixed`` pins parameters (e.g. ``encoder_params(selection)``) so the
-    search spends its trials on the rest. ``catch`` keeps the study going
+    search spends its trials on the rest. Several processes may run the same
+    study at once (one per GPU): trials are counted under a lock, so together
+    they stop at ``n_trials``; trials still running in another live process
+    count towards it. ``catch`` keeps the study going
     when a trial fails (``RuntimeError`` covers CUDA out-of-memory); the
     failure is logged and counts towards the budget.
 
@@ -559,6 +567,8 @@ def tune(
     if pruner is None:
         max_epochs = train.epochs if train is not None else "auto"
         pruner = optuna.pruners.HyperbandPruner(min_resource=3, max_resource=max_epochs, reduction_factor=3)
+    if isinstance(storage, str) and storage.startswith("sqlite"):
+        storage = optuna.storages.RDBStorage(storage, engine_kwargs={"connect_args": {"timeout": 120}})
     study = optuna.create_study(
         study_name=study_name or f"{name}-{layout}",
         storage=storage,
@@ -588,11 +598,47 @@ def tune(
             trial.set_user_attr(key, result[key])
         return result["val_mse"]
 
-    done = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED, optuna.trial.TrialState.FAIL)
-    remaining = n_trials - len(study.get_trials(deepcopy=False, states=done))
-    if remaining > 0:
-        study.optimize(objective, n_trials=remaining, timeout=timeout, catch=catch, gc_after_trial=True)
+    lock = _study_lock(storage, study.study_name)
+    started = time.perf_counter()
+    while timeout is None or time.perf_counter() - started < timeout:
+        with locked(lock):
+            finished, running = study_progress(study)
+            if finished + running >= n_trials:
+                break
+            trial = study.ask()
+            trial.set_user_attr("worker", owner_id())
+        try:
+            value = objective(trial)
+        except optuna.TrialPruned:
+            study.tell(trial, state=optuna.trial.TrialState.PRUNED)
+        except catch as error:
+            optuna.logging.get_logger(__name__).warning(f"trial {trial.number} failed: {error!r}")
+            study.tell(trial, state=optuna.trial.TrialState.FAIL)
+        except BaseException:
+            study.tell(trial, state=optuna.trial.TrialState.FAIL)
+            raise
+        else:
+            study.tell(trial, value)
+        gc.collect()
     return study
+
+
+def _study_lock(storage, study_name: str) -> Path:
+    url = getattr(storage, "url", storage)
+    if isinstance(url, str) and url.startswith("sqlite:///"):
+        return Path(url[len("sqlite:///"):]).with_name(f".{study_name}")
+    return Path(tempfile.gettempdir()) / f"sie-study-{os.getpid()}-{study_name}"
+
+
+def study_progress(study) -> tuple[int, int]:
+    """(finished trials, trials running in a live process). A trial left running by a killed session counts as neither."""
+    import optuna
+
+    done = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED, optuna.trial.TrialState.FAIL)
+    trials = study.get_trials(deepcopy=False)
+    finished = sum(t.state in done for t in trials)
+    running = sum(t.state == optuna.trial.TrialState.RUNNING and alive(t.user_attrs.get("worker")) for t in trials)
+    return finished, running
 
 
 # --------------------------------------------------------------- selection
@@ -648,7 +694,8 @@ def top_trials(study, k: int = 3) -> list:
 
 
 def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = (0, 1, 2), train=None,
-              layout: str | None = None, shuffle_seed: int | None = None) -> Selection:
+              layout: str | None = None, shuffle_seed: int | None = None, store: str | Path | None = None,
+              before_each: Callable[[], Any] | None = None) -> Selection | None:
     """Re-run the best ``k`` trials with ``seeds`` and choose one.
 
     The winner has the lowest mean validation MSE, except that any
@@ -659,6 +706,12 @@ def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = 
     ``layout`` overrides the study's layout: ``layout="shuffled"`` on a
     similarity study is the cheap shuffled-layout control (the control picks
     the best of the same ``k`` candidates on its own frames).
+
+    With ``store`` (a folder) every (trial, seed) fit is saved as it finishes,
+    so an interrupted re-run resumes, and processes sharing the folder split
+    the fits; the call then returns None while fits held by another process
+    are unfinished. ``before_each`` is called before every fit (e.g. to stop
+    when time is up).
     """
     name = study.user_attrs["model"]
     layout = layout or study.user_attrs.get("layout", "similarity")
@@ -671,9 +724,21 @@ def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = 
     if not trials:
         raise ValueError(f"study {study.study_name!r} has no completed trial")
 
+    def fit(trial, seed) -> dict:
+        if before_each is not None:
+            before_each()
+        return evaluate_config(name, trial.params, problem, layout, shuffle_seed, train, seed)
+
+    if store is None:
+        runs_by_trial = {t.number: [fit(t, s) for s in seeds] for t in trials}
+    else:
+        runs_by_trial = _stored_reruns(study, trials, seeds, layout, shuffle_seed, train, Path(store), fit)
+        if runs_by_trial is None:
+            return None
+
     table = []
     for trial in trials:
-        runs = [evaluate_config(name, trial.params, problem, layout, shuffle_seed, train, s) for s in seeds]
+        runs = runs_by_trial[trial.number]
         scores = [r["val_mse"] for r in runs]
         table.append({
             "trial": trial.number,
@@ -690,6 +755,48 @@ def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = 
                                       r["val_mse_mean"]))
     chosen["chosen"] = True
     return Selection(name, layout, dict(chosen["params"]), table, tuple(seeds), shuffle_seed)
+
+
+def _stored_reruns(study, trials, seeds, layout, shuffle_seed, train, store: Path, fit) -> dict | None:
+    """The re-run fits, from ``store/reruns.jsonl`` where saved; runs and saves the missing ones it can claim."""
+    store.mkdir(parents=True, exist_ok=True)
+    path, claims = store / "reruns.jsonl", Claims(store / "claims")
+    setup = hashlib.sha1(repr((layout, shuffle_seed, train)).encode()).hexdigest()[:10]
+
+    def key(trial, seed) -> str:
+        return f"{study.study_name}|{trial.number}|{seed}|{setup}"
+
+    def saved() -> dict:
+        if not path.exists():
+            return {}
+        out = {}
+        for line in path.read_text().splitlines():
+            if line.strip():
+                item = json.loads(line)
+                out[item["key"]] = item["result"]
+        return out
+
+    results = saved()
+    for trial in trials:
+        for seed in seeds:
+            k = key(trial, seed)
+            if k in results or not claims.claim(k):
+                continue
+            try:
+                results = saved()
+                if k in results:
+                    continue
+                result = fit(trial, seed)
+                with locked(path):
+                    with open(path, "a") as f:
+                        f.write(json.dumps({"key": k, "result": result}, default=float) + "\n")
+                results[k] = result
+            finally:
+                claims.release(k)
+    results = saved()
+    if any(key(t, s) not in results for t in trials for s in seeds):
+        return None
+    return {t.number: [results[key(t, s)] for s in seeds] for t in trials}
 
 
 def run_final(
@@ -746,7 +853,10 @@ REUSABLE = ({"simvp", "tau"}, {"itransformer", "itransformer_id"})
 
 def save_selections(path: str | Path, selections: Sequence[Selection]) -> None:
     """Write the chosen configurations to JSON (for the final run in another session)."""
-    Path(path).write_text(json.dumps([asdict(s) for s in selections], indent=1))
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(json.dumps([asdict(s) for s in selections], indent=1))
+    os.replace(tmp, path)
 
 
 def load_selections(path: str | Path) -> list[Selection]:
@@ -782,6 +892,7 @@ __all__ = [
     "evaluate_config",
     "load_selections",
     "rerun_top",
+    "study_progress",
     "run_final",
     "save_selections",
     "search_train_config",
