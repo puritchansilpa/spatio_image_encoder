@@ -24,6 +24,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -140,6 +141,41 @@ def _append(path: Path, rows: Sequence[dict]) -> None:
         if new:
             writer.writeheader()
         writer.writerows(rows)
+
+
+def discard_runs(out_dir: str | Path, labels, prefixes: Sequence[str] = ()) -> int:
+    """Move the rows of models ``labels`` (or starting with ``prefixes``) from ``results.csv`` to ``results_replaced.csv``.
+
+    For runs whose settings have changed (e.g. a model tuned after it ran on
+    defaults): they are run again. Returns the number of rows moved.
+    """
+    out = Path(out_dir)
+    path = out / "results.csv"
+    if not path.exists():
+        return 0
+    labels, prefixes = set(labels), tuple(prefixes)
+    with locked(path):
+        with open(path, newline="") as f:
+            reader = csv.DictReader(f)
+            fields, rows = reader.fieldnames or RESULT_FIELDS, list(reader)
+        drop = [r["model"] in labels or bool(prefixes and r["model"].startswith(prefixes)) for r in rows]
+        gone = [r for r, d in zip(rows, drop) if d]
+        if not gone:
+            return 0
+        replaced = out / "results_replaced.csv"
+        new = not replaced.exists()
+        with open(replaced, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            if new:
+                writer.writeheader()
+            writer.writerows(gone)
+        tmp = out / f".results.csv.{os.getpid()}"
+        with open(tmp, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows([r for r, d in zip(rows, drop) if not d])
+        os.replace(tmp, path)
+    return len(gone)
 
 
 def _fingerprint(problem: TuningProblem) -> dict:

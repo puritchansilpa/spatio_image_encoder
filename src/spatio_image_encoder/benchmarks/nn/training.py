@@ -123,6 +123,14 @@ class _Batcher:
             yield self._inputs(t), self.y[t[:, None] + self.horizons[None, :]]
 
 
+def _empty_cache(device: torch.device) -> None:
+    import gc
+
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
 class TorchForecaster(Forecaster):
     """Wraps a baseline network with the shared training loop.
 
@@ -171,6 +179,8 @@ class TorchForecaster(Forecaster):
         batcher = _Batcher(data, device, self.inputs)
         generator = torch.Generator().manual_seed(self.seed)
         history = TrainHistory()
+        self.micro_batch_ = cfg.batch_size
+        self.eval_batch_ = cfg.resolved_eval_batch_size
         best_state, best_val, stale = None, np.inf, 0
         started = time.perf_counter()
 
@@ -180,11 +190,18 @@ class TorchForecaster(Forecaster):
             for i, (inputs, target) in enumerate(batcher.batches("train", cfg.batch_size, True, generator)):
                 if cfg.max_train_batches is not None and i >= cfg.max_train_batches:
                     break
-                optimiser.zero_grad(set_to_none=True)
-                with self._autocast(device, amp_dtype):
-                    out = model(*inputs)
-                loss = loss_fn(out.float(), target)
-                scaler.scale(loss).backward()
+                while True:  # a batch that does not fit is split, with the gradients added up (same batch)
+                    optimiser.zero_grad(set_to_none=True)
+                    try:
+                        loss = self._backward(model, inputs, target, loss_fn, scaler, device, amp_dtype)
+                        break
+                    except torch.OutOfMemoryError:
+                        pass
+                    optimiser.zero_grad(set_to_none=True)
+                    _empty_cache(device)
+                    if self.micro_batch_ <= 1:
+                        raise torch.OutOfMemoryError("CUDA out of memory with one window per micro-batch")
+                    self.micro_batch_ = max(1, min(self.micro_batch_, len(target)) // 2)
                 if cfg.grad_clip is not None:
                     scaler.unscale_(optimiser)
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -211,6 +228,18 @@ class TorchForecaster(Forecaster):
         self.model_, self.history_ = model, history
         return self
 
+    def _backward(self, model, inputs, target, loss_fn, scaler, device, amp_dtype) -> torch.Tensor:
+        """Loss of one batch and its gradients, in micro-batches of ``micro_batch_`` windows."""
+        n, step, total = len(target), self.micro_batch_, None
+        for start in range(0, n, step):
+            part = slice(start, start + step)
+            with self._autocast(device, amp_dtype):
+                out = model(*(x[part] for x in inputs))
+            loss = loss_fn(out.float(), target[part]) * (len(target[part]) / n)
+            scaler.scale(loss).backward()
+            total = loss.detach() if total is None else total + loss.detach()
+        return total
+
     def predict(self, data: BenchmarkData, part: str) -> np.ndarray:
         if self.model_ is None:
             raise RuntimeError("call fit() first")
@@ -224,10 +253,22 @@ class TorchForecaster(Forecaster):
     def _predict(self, model: nn.Module, batcher: _Batcher, part: str) -> np.ndarray:
         model.eval()
         amp_dtype = self.train_config.autocast_dtype(batcher.device)
-        outs = []
-        with torch.inference_mode(), self._autocast(batcher.device, amp_dtype):
-            for inputs, _ in batcher.batches(part, self.train_config.resolved_eval_batch_size, False):
-                outs.append(model(*inputs).float().cpu().numpy())
+        size = getattr(self, "eval_batch_", None) or self.train_config.resolved_eval_batch_size
+        while True:  # halve the batch until a pass fits in memory
+            outs = []
+            try:
+                with torch.inference_mode(), self._autocast(batcher.device, amp_dtype):
+                    for inputs, _ in batcher.batches(part, size, False):
+                        outs.append(model(*inputs).float().cpu().numpy())
+                break
+            except torch.OutOfMemoryError:
+                pass
+            outs = []
+            _empty_cache(batcher.device)
+            if size <= 1:
+                raise torch.OutOfMemoryError("CUDA out of memory with one window per batch")
+            size = max(1, size // 2)
+            self.eval_batch_ = size
         if not outs:
             return np.zeros((0, batcher.data.n_horizons, batcher.data.n_targets))
         return np.concatenate(outs).astype(np.float64)

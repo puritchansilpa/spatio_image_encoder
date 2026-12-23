@@ -545,7 +545,10 @@ def tune(
     they stop at ``n_trials``; trials still running in another live process
     count towards it. ``catch`` keeps the study going
     when a trial fails (``RuntimeError`` covers CUDA out-of-memory); the
-    failure is logged and counts towards the budget.
+    failure is logged and the trial is tried again with new parameters
+    (failures beyond ``n_trials`` count, so a model that always fails stops).
+    A batch that does not fit in GPU memory is split during training, so
+    out-of-memory failures should be rare.
 
     Returns:
         The ``optuna.Study``; ``study.user_attrs`` records the model and layout
@@ -602,7 +605,7 @@ def tune(
     started = time.perf_counter()
     while timeout is None or time.perf_counter() - started < timeout:
         with locked(lock):
-            finished, running = study_progress(study)
+            finished, running = study_progress(study, n_trials)
             if finished + running >= n_trials:
                 break
             trial = study.ask()
@@ -612,15 +615,29 @@ def tune(
         except optuna.TrialPruned:
             study.tell(trial, state=optuna.trial.TrialState.PRUNED)
         except catch as error:
-            optuna.logging.get_logger(__name__).warning(f"trial {trial.number} failed: {error!r}")
+            reason = repr(error)[:300]
+            del error  # drop the traceback, which holds the failed model's GPU memory
+            optuna.logging.get_logger(__name__).warning(f"trial {trial.number} failed: {reason}")
+            trial.set_user_attr("failed", reason)
             study.tell(trial, state=optuna.trial.TrialState.FAIL)
         except BaseException:
             study.tell(trial, state=optuna.trial.TrialState.FAIL)
             raise
         else:
             study.tell(trial, value)
-        gc.collect()
+        _free_memory()
     return study
+
+
+def _free_memory() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
 
 
 def _study_lock(storage, study_name: str) -> Path:
@@ -630,13 +647,21 @@ def _study_lock(storage, study_name: str) -> Path:
     return Path(tempfile.gettempdir()) / f"sie-study-{os.getpid()}-{study_name}"
 
 
-def study_progress(study) -> tuple[int, int]:
-    """(finished trials, trials running in a live process). A trial left running by a killed session counts as neither."""
+def study_progress(study, n_trials: int | None = None) -> tuple[int, int]:
+    """(finished trials, trials running in a live process).
+
+    A trial left running by a killed session counts as neither. With
+    ``n_trials``, failed trials (e.g. out of memory) are tried again: only
+    failures beyond ``n_trials`` count as finished, so a model that always
+    fails still stops.
+    """
     import optuna
 
-    done = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED, optuna.trial.TrialState.FAIL)
+    state = optuna.trial.TrialState
     trials = study.get_trials(deepcopy=False)
-    finished = sum(t.state in done for t in trials)
+    failed = sum(t.state == state.FAIL for t in trials)
+    finished = sum(t.state in (state.COMPLETE, state.PRUNED) for t in trials)
+    finished += failed if n_trials is None else max(0, failed - n_trials)
     running = sum(t.state == optuna.trial.TrialState.RUNNING and alive(t.user_attrs.get("worker")) for t in trials)
     return finished, running
 

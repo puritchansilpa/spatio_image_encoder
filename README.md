@@ -277,6 +277,11 @@ Results go to `default/` or `tuned/`, so runs on default and tuned settings neve
 - The best-trial re-runs are saved one by one, in `tuning/reruns/`, so they resume after a stop.
 - The logs are prefixed `[gpu0]` / `[gpu1]`. They are also written to `workers/gpu<i>.log`.
 
+**GPU memory:** a training batch that does not fit is split into smaller pieces, and their gradients are added up. The model is trained on the same batch with the same result, only slower. Prediction halves its batch instead.
+- A trial that still fails (out of memory or otherwise) is tried again with new parameters. Failures beyond a study's budget count towards it, so a model that always fails still stops.
+- If the saved tuning results lack a model because all its trials failed, the next session tunes that model.
+- Any runs that model made with untuned defaults move to `results_replaced.csv`, and are run again.
+
 Install (Python 3.10+):
 
 ```bash

@@ -42,7 +42,7 @@ import numpy as np
 from .ablation import GROUPS, ablation_jobs, ablation_plan, ablation_table
 from .config import EncoderConfig, LayoutConfig
 from .coordination import locked
-from .experiment import IMAGE_BACKBONES, cost_table, default_jobs, layout_control_table, read_results, run_experiment
+from .experiment import IMAGE_BACKBONES, discard_runs, cost_table, default_jobs, layout_control_table, read_results, run_experiment
 from .history import DEFAULT_FRACTIONS, history_sweep, history_table, layout_gap_by_history, read_sweep
 from .tuning import (
     BASELINE_MODELS,
@@ -204,7 +204,8 @@ def run_campaign(
         selections = None
         base = encoder or _default_encoder()
         if tuned:
-            base, selections = _tune(x_exog, y, spec, split, tuning_dir, s, check_leakage, "tune" in tasks, left, log)
+            base, selections = _tune(x_exog, y, spec, split, tuning_dir, s, check_leakage, "tune" in tasks, left, log,
+                                     results_root=root)
             if selections is None:
                 state["tune"] = "incomplete"
                 return finish()
@@ -373,11 +374,14 @@ def _default_encoder(resolution: int = 32) -> EncoderConfig:
 
 
 def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leakage: bool, may_run: bool,
-          left, log, poll_seconds: float = 30.0) -> tuple[EncoderConfig, list | None]:
+          left, log, poll_seconds: float = 30.0, results_root: Path | None = None) -> tuple[EncoderConfig, list | None]:
     """Layout tuning, studies and selection; returns the tuned encoder and selections (None if unfinished).
 
     Several workers may run this at once: they share the studies' trials and
     the re-runs, and wait for each other where a step needs another's result.
+    If saved selections lack a model that should be tuned (all its trials
+    failed), that model is tuned now and its earlier runs under
+    ``results_root``, made with untuned defaults, are set aside.
     """
     from .layout_quality import tune_layout
 
@@ -393,21 +397,32 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
             log(result.summary())
             base, resolutions = result.config, candidate_resolutions(result, k=2)
             layout_path.write_bytes(pickle.dumps((base, resolutions)))
-    if selections_path.exists():
-        return base, load_selections(selections_path)
+    trials = {name: n for name, n in s.trials.items() if n}
+    order = [s.encoder_from] + [m for m in IMAGE_MODELS if m != s.encoder_from] + list(BASELINE_MODELS)
+    order = [m for m in dict.fromkeys(order) if m in trials and (m in s.image_models or m not in IMAGE_MODELS)]
+    if not s.baselines:
+        order = [m for m in order if m in IMAGE_MODELS]
+    existing = load_selections(selections_path) if selections_path.exists() else None
+    if existing is not None:
+        missing = [m for m in order if m not in {sel.model for sel in existing}]
+        if not missing or not may_run:
+            return base, existing
+        log(f"\n=== tuning: the saved settings lack {missing} (all their trials failed); tuning them now")
     if not may_run:
         return base, None
+    to_tune = set(order) if existing is None else set(missing)
 
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     problem = TuningProblem(x_exog, y, spec, split, base, resolutions=resolutions, check_leakage=check_leakage)
     storage = f"sqlite:///{folder / 'tuning.db'}"
-    trials = {name: n for name, n in s.trials.items() if n}
-    order = [s.encoder_from] + [m for m in IMAGE_MODELS if m != s.encoder_from] + list(BASELINE_MODELS)
-    order = [m for m in dict.fromkeys(order) if m in trials and (m in s.image_models or m not in IMAGE_MODELS)]
-    if not s.baselines:
-        order = [m for m in order if m in IMAGE_MODELS]
+
+    def stored(name):
+        try:
+            return optuna.load_study(study_name=f"{name}-similarity", storage=storage)
+        except KeyError:
+            return None
 
     def search_train(name):
         return None if name in ("ridge", "lightgbm") else s.search_train
@@ -420,18 +435,27 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
         for name in order:
             if name in studies:
                 continue
+            if name not in to_tune:  # tuned earlier: read only
+                studies[name] = stored(name)
+                if name == s.encoder_from and studies[name] is not None and top_trials(studies[name], 1):
+                    fixed = encoder_params(top_trials(studies[name], 1)[0].params)
+                progressed = True
+                continue
             dependent = name in IMAGE_MODELS and name != s.encoder_from and s.encoder_from in order
             if dependent and s.encoder_from not in studies:
                 waiting = True
                 continue
+            pinned = fixed or {}
+            if dependent and stored(name) is not None:  # keep the encoder settings it was started with
+                pinned = stored(name).user_attrs.get("fixed", pinned)
             hours = left()
             if name not in announced:
                 log(f"\n=== tuning: {name} ({trials[name]} trials)")
                 announced.add(name)
             study = tune(name, problem, n_trials=trials[name], storage=storage,
                          timeout=None if hours is None else hours * 3600, train=search_train(name),
-                         fixed=(fixed or {}) if dependent else None)
-            finished, running = study_progress(study)
+                         fixed=pinned if dependent else None)
+            finished, running = study_progress(study, trials[name])
             if finished >= trials[name] and not running:
                 best = study.best_value if top_trials(study, 1) else math.nan
                 log(f"{name}: {finished}/{trials[name]} trials, best val MSE {best:.4f}")
@@ -455,7 +479,7 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
     log("\n=== tuning: re-running the best trials")
     groups = []
     for name in order:
-        if top_trials(studies[name], 1):
+        if name in to_tune and top_trials(studies[name], 1):
             groups.append((name, None))
             if s.shuffled and name in IMAGE_MODELS:
                 groups.append((name, "shuffled"))
@@ -479,12 +503,25 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
                 log("waiting for re-runs in another worker")
                 waiting_logged = True
             time.sleep(poll_seconds)
-    selections = [reruns[g] for g in groups]
+    kept = [sel for sel in existing or [] if sel.model not in to_tune and sel.model not in s.controls]
+    selections = kept + [reruns[g] for g in groups]
     by_label = {sel.label: sel for sel in selections}
     for control, parent in s.controls.items():
         if parent in by_label:
             selections.append(reuse(by_label[parent], control))
     with locked(selections_path):
+        if existing is not None:
+            current = load_selections(selections_path)
+            if {sel.model for sel in selections} <= {sel.model for sel in current}:
+                return base, current  # another worker saved them (and set the old runs aside) first
+            redone = {sel.label for sel in selections if sel.model in to_tune or s.controls.get(sel.model) in to_tune}
+            redone |= {f"{m}+shuffled" for m in to_tune} | set(to_tune)
+            if results_root is not None:
+                for results in sorted(Path(results_root).glob("**/results.csv")):
+                    n = discard_runs(results.parent, redone, prefixes=tuple(f"{m}@" for m in to_tune))
+                    if n:
+                        log(f"set aside {n} rows of {sorted(redone)} made before tuning, in {results.parent}"
+                            " (results_replaced.csv)")
         save_selections(selections_path, selections)
     log(f"saved {[sel.label for sel in selections]} to {selections_path}")
     return base, selections
