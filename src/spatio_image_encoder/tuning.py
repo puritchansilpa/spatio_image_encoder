@@ -39,6 +39,7 @@ import math
 import os
 import tempfile
 import time
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -564,27 +565,31 @@ def tune(
     if train is None and space.neural:
         train = search_train_config()
 
-    sampler = optuna.samplers.TPESampler(seed=sampler_seed, multivariate=True, group=True)
-    if fixed:
-        sampler = optuna.samplers.PartialFixedSampler(dict(fixed), sampler)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
+        sampler = optuna.samplers.TPESampler(seed=sampler_seed, multivariate=True, group=True)
+        if fixed:
+            sampler = optuna.samplers.PartialFixedSampler(dict(fixed), sampler)
     if pruner is None:
         max_epochs = train.epochs if train is not None else "auto"
         pruner = optuna.pruners.HyperbandPruner(min_resource=3, max_resource=max_epochs, reduction_factor=3)
-    if isinstance(storage, str) and storage.startswith("sqlite"):
-        storage = optuna.storages.RDBStorage(storage, engine_kwargs={"connect_args": {"timeout": 120}})
-    study = optuna.create_study(
-        study_name=study_name or f"{name}-{layout}",
-        storage=storage,
-        direction="minimize",
-        sampler=sampler,
-        pruner=pruner,
-        load_if_exists=True,
-    )
+    lock = _db_lock(storage)
+    if isinstance(storage, str):
+        storage = open_storage(storage)
     attrs = {"model": name, "layout": layout, "shuffle_seed": shuffle_seed, "fixed": dict(fixed or {})}
-    for key, value in attrs.items():
-        if key in study.user_attrs and study.user_attrs[key] != value:
-            raise ValueError(f"study {study.study_name!r} was created with {key}={study.user_attrs[key]!r}")
-        study.set_user_attr(key, value)
+    with locked(lock):  # workers starting together must not create the study (or the database) twice
+        study = optuna.create_study(
+            study_name=study_name or f"{name}-{layout}",
+            storage=storage,
+            direction="minimize",
+            sampler=sampler,
+            pruner=pruner,
+            load_if_exists=True,
+        )
+        for key, value in attrs.items():
+            if key in study.user_attrs and study.user_attrs[key] != value:
+                raise ValueError(f"study {study.study_name!r} was created with {key}={study.user_attrs[key]!r}")
+            study.set_user_attr(key, value)
 
     def objective(trial) -> float:
         space.suggest(trial, problem)
@@ -601,13 +606,14 @@ def tune(
             trial.set_user_attr(key, result[key])
         return result["val_mse"]
 
-    lock = _study_lock(storage, study.study_name)
     started = time.perf_counter()
     while timeout is None or time.perf_counter() - started < timeout:
         with locked(lock):
             finished, running = study_progress(study, n_trials)
             if finished + running >= n_trials:
                 break
+            if timeout is not None and time.perf_counter() - started + trial_seconds(study) > timeout:
+                break  # the next trial would probably not finish in time
             trial = study.ask()
             trial.set_user_attr("worker", owner_id())
         try:
@@ -640,11 +646,41 @@ def _free_memory() -> None:
         pass
 
 
-def _study_lock(storage, study_name: str) -> Path:
+def _db_lock(storage) -> Path:
+    """A lock file next to a SQLite database (shared by the processes using it)."""
     url = getattr(storage, "url", storage)
     if isinstance(url, str) and url.startswith("sqlite:///"):
-        return Path(url[len("sqlite:///"):]).with_name(f".{study_name}")
-    return Path(tempfile.gettempdir()) / f"sie-study-{os.getpid()}-{study_name}"
+        db = Path(url[len("sqlite:///"):])
+        return db.with_name(f".{db.name}")
+    return Path(tempfile.gettempdir()) / f"sie-study-{os.getpid()}-{id(storage)}"
+
+
+_STORAGES: dict = {}
+
+
+def open_storage(url: str):
+    """An Optuna storage for ``url``, opened once per process; SQLite waits up to 2 min for a busy database."""
+    import optuna
+
+    key = (os.getpid(), url)
+    if key not in _STORAGES:
+        kwargs = {"engine_kwargs": {"connect_args": {"timeout": 120}}} if url.startswith("sqlite") else {}
+        with locked(_db_lock(url)):  # the first process creates the tables
+            _STORAGES[key] = optuna.storages.RDBStorage(url, **kwargs)
+    return _STORAGES[key]
+
+
+def trial_seconds(study, quantile: float = 0.75) -> float:
+    """A cautious guess of one trial's duration: the ``quantile`` of finished trials' durations (0 if none)."""
+    import optuna
+
+    finished = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
+    durations = [(t.datetime_complete - t.datetime_start).total_seconds() for t in study.get_trials(deepcopy=False)
+                 if t.state in finished and t.datetime_start and t.datetime_complete]
+    complete = [(t.datetime_complete - t.datetime_start).total_seconds() for t in study.get_trials(deepcopy=False)
+                if t.state == optuna.trial.TrialState.COMPLETE and t.datetime_start and t.datetime_complete]
+    pool = complete or durations
+    return float(np.quantile(pool, quantile)) if pool else 0.0
 
 
 def study_progress(study, n_trials: int | None = None) -> tuple[int, int]:
@@ -735,8 +771,8 @@ def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = 
     With ``store`` (a folder) every (trial, seed) fit is saved as it finishes,
     so an interrupted re-run resumes, and processes sharing the folder split
     the fits; the call then returns None while fits held by another process
-    are unfinished. ``before_each`` is called before every fit (e.g. to stop
-    when time is up).
+    are unfinished. ``before_each(seconds)`` is called before every fit with
+    a guess of its duration (e.g. to stop when it would not finish in time).
     """
     name = study.user_attrs["model"]
     layout = layout or study.user_attrs.get("layout", "similarity")
@@ -750,8 +786,8 @@ def rerun_top(study, problem: TuningProblem, k: int = 3, seeds: Sequence[int] = 
         raise ValueError(f"study {study.study_name!r} has no completed trial")
 
     def fit(trial, seed) -> dict:
-        if before_each is not None:
-            before_each()
+        if before_each is not None:  # gets the trial's own search time as a guess of this fit's time
+            before_each(float(trial.user_attrs.get("fit_seconds") or 0.0))
         return evaluate_config(name, trial.params, problem, layout, shuffle_seed, train, seed)
 
     if store is None:
@@ -917,7 +953,9 @@ __all__ = [
     "evaluate_config",
     "load_selections",
     "rerun_top",
+    "open_storage",
     "study_progress",
+    "trial_seconds",
     "run_final",
     "save_selections",
     "search_train_config",

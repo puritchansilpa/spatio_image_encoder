@@ -100,9 +100,9 @@ def test_rerun_store_resumes(tmp_path):
 
     study = tune("ridge", scope["PROBLEM"], n_trials=3)
     calls = []
-    first = rerun_top(study, scope["PROBLEM"], k=2, seeds=(0, 1), store=tmp_path, before_each=lambda: calls.append(1))
+    first = rerun_top(study, scope["PROBLEM"], k=2, seeds=(0, 1), store=tmp_path, before_each=lambda seconds: calls.append(seconds))
     assert len(calls) == 4
-    again = rerun_top(study, scope["PROBLEM"], k=2, seeds=(0, 1), store=tmp_path, before_each=lambda: calls.append(1))
+    again = rerun_top(study, scope["PROBLEM"], k=2, seeds=(0, 1), store=tmp_path, before_each=lambda seconds: calls.append(seconds))
     assert len(calls) == 4 and again.params == first.params  # nothing refitted
     lines = (tmp_path / "reruns.jsonl").read_text().splitlines()
     assert len(lines) == 4 and json.loads(lines[0])["result"]["val_mse"] > 0
@@ -140,3 +140,57 @@ def test_campaign_with_two_workers(tmp_path):
                 if r["part"] == "test" and r["scale"] == "scaled" and r["horizon"] == "all"]
         runs = [(r["model"], r["seed"]) for r in rows]
         assert runs and len(runs) == len(set(runs)), folder
+
+
+def test_processes_creating_a_new_database_together(tmp_path):
+    pytest.importorskip("optuna")
+    body = f"""
+    from spatio_image_encoder.tuning import tune
+    tune("ridge", PROBLEM, n_trials=6, storage="sqlite:///{tmp_path / 'fresh.db'}")
+    """
+    _finish([_start(tmp_path, f"c{i}", body) for i in range(4)])
+    import optuna
+
+    study = optuna.load_study(study_name="ridge-similarity", storage=f"sqlite:///{tmp_path / 'fresh.db'}")
+    assert len(study.trials) == 6
+
+
+def _small_campaign_args(tmp_path):
+    from spatio_image_encoder import ChronologicalSplit, WindowSpec, make_moving_front
+    from spatio_image_encoder.benchmarks.nn.training import TrainConfig
+    from spatio_image_encoder.campaign import CampaignSettings
+
+    tiny = TrainConfig(epochs=1, max_train_batches=2, batch_size=32, device="cpu")
+    raw = make_moving_front(n_steps=400, n_sensors=12, seed=0)
+    settings = CampaignSettings(seeds=(0, 1), image_models=(), baselines=True, shuffled=False,
+                                only=("seasonal_naive", "ridge"), train=tiny)
+    from spatio_image_encoder import EncoderConfig, LayoutConfig, RenderConfig
+
+    enc = EncoderConfig(layout=LayoutConfig(method="pca"), render=RenderConfig(resolution=(8, 8)))
+    return dict(x_exog=raw.x, y=raw.y, spec=WindowSpec(seq_len=4, horizons=(1,)),
+                split=ChronologicalSplit.from_ratios(400, 0.6, 0.2), out_dir=str(tmp_path), tasks=("benchmark",),
+                settings=settings, encoder=enc, check_leakage=False, dataset="", max_hours=None)
+
+
+def test_a_crashed_worker_is_started_again(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    from spatio_image_encoder.campaign import _run_workers
+
+    flag = tmp_path / "crash"
+    flag.write_text("")
+    monkeypatch.setenv("SIE_WORKER_TEST", f"crash_once:{flag}")
+    lines = []
+    status = _run_workers(2, lines.append, _small_campaign_args(tmp_path), poll_seconds=0.5)
+    assert any("crashed (exit code 3" in line for line in lines), "\n".join(lines)
+    assert status.state["benchmark"] == "done"
+
+
+def test_workers_past_the_deadline_are_stopped(tmp_path, monkeypatch):
+    from spatio_image_encoder.campaign import _run_workers
+
+    monkeypatch.setenv("SIE_WORKER_TEST", "hang")
+    args = {**_small_campaign_args(tmp_path), "max_hours": 0.0005}
+    lines = []
+    status = _run_workers(2, lines.append, args, grace_hours=0.0, poll_seconds=0.5)
+    assert any("stopping the workers" in line for line in lines)
+    assert status.state["benchmark"] == "incomplete" and not status.finished

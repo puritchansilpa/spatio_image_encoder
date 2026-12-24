@@ -306,7 +306,10 @@ def run_experiment(
         skipped = []
         for job, seed in todo:
             if max_hours is not None:
-                estimate = float(np.mean(durations[job.label])) if job.label in durations else 0.0
+                if job.label in durations:
+                    estimate = float(np.mean(durations[job.label]))
+                else:  # not run yet: assume as long as the slowest model so far (cautious)
+                    estimate = max((float(np.mean(v)) for v in durations.values()), default=0.0)
                 if time.perf_counter() - started + estimate > max_hours * 3600:
                     log(f"stopping: {job.label} seed {seed} (~{estimate / 60:.0f} min) would pass max_hours={max_hours}")
                     out_of_time = True

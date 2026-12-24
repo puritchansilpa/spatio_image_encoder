@@ -55,6 +55,7 @@ from .tuning import (
     rerun_top,
     reuse,
     save_selections,
+    open_storage,
     study_progress,
     top_trials,
     tune,
@@ -305,8 +306,15 @@ def gpu_count() -> int:
         return 1
 
 
-def _run_workers(n: int, log, args: dict) -> CampaignStatus:
-    """Start ``n`` worker processes (one GPU each) on the same campaign and wait for them."""
+def _run_workers(n: int, log, args: dict, grace_hours: float = 0.5, max_restarts: int = 3,
+                 poll_seconds: float = 5.0) -> CampaignStatus:
+    """Start ``n`` worker processes (one GPU each) on the same campaign and wait for them.
+
+    A worker that crashes is started again (up to ``max_restarts`` times) while
+    time is left. With ``max_hours``, workers still running ``grace_hours``
+    after it are stopped, so the notebook ends (and Kaggle saves its output)
+    before the 12-hour limit; their unfinished trial or run is redone next session.
+    """
     import os
     import subprocess
     import sys
@@ -315,53 +323,85 @@ def _run_workers(n: int, log, args: dict) -> CampaignStatus:
     folder = Path(args["out_dir"]) / "workers"
     folder.mkdir(parents=True, exist_ok=True)
     args_path = folder / "args.pkl"
-    args_path.write_bytes(pickle.dumps(args))
     threads = max(1, (os.cpu_count() or n) // n)
+    max_hours = args.get("max_hours")
+    started = time.perf_counter()
     log(f"starting {n} workers, one per GPU, {threads} CPU threads each; logs also in {folder}")
-    procs, readers = [], []
+
+    def elapsed_hours() -> float:
+        return (time.perf_counter() - started) / 3600
+
+    def start(i: int):
+        hours = None if max_hours is None else max_hours - elapsed_hours()
+        args_path_i = folder / f"args{i}.pkl"
+        args_path_i.write_bytes(pickle.dumps({**args, "max_hours": hours}))
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(i), "OMP_NUM_THREADS": str(threads),
+               "PYTHONUNBUFFERED": "1"}
+        status_path = folder / f"status{i}.json"
+        status_path.unlink(missing_ok=True)
+        proc = subprocess.Popen([sys.executable, "-m", "spatio_image_encoder._worker", str(args_path_i),
+                                 str(status_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+
+        def relay():
+            with open(folder / f"gpu{i}.log", "a") as f:
+                for line in proc.stdout:
+                    f.write(line)
+                    f.flush()
+                    log(f"[gpu{i}] {line.rstrip()}")
+
+        threading.Thread(target=relay, daemon=True).start()
+        return proc
+
+    procs, restarts, stopped = {}, dict.fromkeys(range(n), 0), False
     try:
         for i in range(n):
-            env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(i), "OMP_NUM_THREADS": str(threads),
-                   "PYTHONUNBUFFERED": "1"}
-            status_path = folder / f"status{i}.json"
-            status_path.unlink(missing_ok=True)
-            proc = subprocess.Popen([sys.executable, "-m", "spatio_image_encoder._worker", str(args_path),
-                                     str(status_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, bufsize=1)
-            procs.append(proc)
-
-            def relay(proc=proc, i=i):
-                with open(folder / f"gpu{i}.log", "a") as f:
-                    for line in proc.stdout:
-                        f.write(line)
-                        f.flush()
-                        log(f"[gpu{i}] {line.rstrip()}")
-
-            reader = threading.Thread(target=relay, daemon=True)
-            reader.start()
-            readers.append(reader)
+            procs[i] = start(i)
             time.sleep(2)  # the first worker takes the layout lock first
-        codes = [p.wait() for p in procs]
-        for reader in readers:
-            reader.join(timeout=10)
+        while any(p.poll() is None for p in procs.values()):
+            time.sleep(poll_seconds)
+            for i, p in procs.items():
+                code = p.poll()
+                if code not in (None, 0) and restarts[i] < max_restarts and not stopped and (
+                        max_hours is None or elapsed_hours() < max_hours - 0.25):
+                    restarts[i] += 1
+                    log(f"worker {i} crashed (exit code {code}; see {folder / f'gpu{i}.log'}); "
+                        f"starting it again ({restarts[i]}/{max_restarts})")
+                    procs[i] = start(i)
+            if max_hours is not None and not stopped and elapsed_hours() > max_hours + grace_hours:
+                log(f"stopping the workers: {grace_hours} h past max_hours (their current run is redone next session)")
+                stopped = True
+                for p in procs.values():
+                    p.terminate()
+                deadline = time.perf_counter() + 60
+                while any(p.poll() is None for p in procs.values()) and time.perf_counter() < deadline:
+                    time.sleep(1)
+                for p in procs.values():
+                    if p.poll() is None:
+                        p.kill()
     except BaseException:
-        for p in procs:
+        for p in procs.values():
             p.terminate()
         raise
+    time.sleep(1)  # let the log relays finish
     statuses = []
-    for i, code in enumerate(codes):
+    for i, p in procs.items():
         path = folder / f"status{i}.json"
         if path.exists():
             statuses.append(json.loads(path.read_text()))
         else:
-            log(f"worker {i} ended with exit code {code} and no status (see {folder / f'gpu{i}.log'})")
-    if not statuses:
-        raise RuntimeError(f"every worker failed; see the logs in {folder}")
-    state = {}
-    for task in TASKS:
-        values = [st["state"][task] for st in statuses]
-        state[task] = "done" if "done" in values else ("incomplete" if "incomplete" in values else values[0])
-    status = CampaignStatus(Path(statuses[0]["root"]), state, max(st["hours"] for st in statuses))
+            log(f"worker {i} ended with exit code {p.returncode} and no status (see {folder / f'gpu{i}.log'})")
+    if statuses:
+        state = {}
+        for task in TASKS:
+            values = [st["state"][task] for st in statuses]
+            state[task] = "done" if "done" in values else ("incomplete" if "incomplete" in values else values[0])
+        status = CampaignStatus(Path(statuses[0]["root"]), state, elapsed_hours())
+    else:  # no worker reported: say so, but let the notebook finish and save its output
+        tasks = args["tasks"]
+        state = {task: ("incomplete" if task in tasks else "not chosen") for task in TASKS}
+        status = CampaignStatus(Path(args["out_dir"]), state, elapsed_hours())
+        log(f"no worker finished normally; see the logs in {folder}")
     log("\n" + status.summary())
     return status
 
@@ -420,7 +460,7 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
 
     def stored(name):
         try:
-            return optuna.load_study(study_name=f"{name}-similarity", storage=storage)
+            return optuna.load_study(study_name=f"{name}-similarity", storage=open_storage(storage))
         except KeyError:
             return None
 
@@ -484,6 +524,12 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
             if s.shuffled and name in IMAGE_MODELS:
                 groups.append((name, "shuffled"))
     reruns, waiting_logged = {}, False
+
+    def fits(seconds: float) -> None:
+        hours = left()
+        if hours is not None and seconds > hours * 3600:
+            log(f"stopping: the next re-run (~{seconds / 60:.0f} min) would pass max_hours")
+            raise _OutOfTime
     while len(reruns) < len(groups):
         progressed = False
         for name, layout in groups:
@@ -491,7 +537,7 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
                 continue
             selection = rerun_top(studies[name], problem, k=s.top_k, seeds=tuple(s.rerun_seeds),
                                   train=search_train(name), layout=layout, store=folder / "reruns",
-                                  before_each=left)
+                                  before_each=fits)
             if selection is not None:
                 reruns[(name, layout)] = selection
                 progressed = True
