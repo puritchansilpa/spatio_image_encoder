@@ -270,6 +270,8 @@ The order puts early results first:
 
 Results go to `default/` or `tuned/`, so runs on default and tuned settings never mix.
 
+**Tune once, reuse elsewhere:** `CampaignSettings(tuned_from="<campaign folder>")`, or `TUNED_FROM = "all_xy"` in the notebook. This copies another dataset's tuned settings instead of tuning: no trials run. The layout is still fitted to the new dataset, which trains no model and takes minutes. The image models take the new dataset's grid size; every other setting, the baselines' included, is copied. The report marks the settings as copied.
+
 **Two GPUs** (Kaggle "GPU T4 x2"): `run_campaign(..., workers="auto")`, which is the notebook's default `WORKERS`, starts one process per GPU on the same folder. They split the work instead of splitting each batch: the models are small, so splitting a batch across two GPUs gains little.
 - Each Optuna trial, benchmark run, history run, ablation run and best-trial re-run is claimed before it starts, so none runs twice. The claim of a process that has died is free again.
 - Two workers stop together at a study's trial budget.

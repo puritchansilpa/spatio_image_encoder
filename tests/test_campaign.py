@@ -89,3 +89,39 @@ def test_plan_counts_runs():
     assert "history    4 jobs x 1 shorter fractions x 1 seeds = 4 runs" in text
     assert "ablation   3 configurations x 1 backbones x 1 seeds = 3 runs" in text
     assert "tune" in text
+
+
+def test_settings_copied_from_another_dataset(tmp_path):
+    pytest.importorskip("optuna")
+    import json
+
+    from spatio_image_encoder.campaign import transfer_selections
+    from spatio_image_encoder.tuning import load_selections
+
+    settings = CampaignSettings(
+        seeds=(0,), image_models=("simvp",), only=("ridge", "simvp", "simvp+shuffled"), train=TINY,
+        trials={"simvp": 2, "ridge": 1}, top_k=1, rerun_seeds=(0,), search_train=TINY,
+    )
+    source = tmp_path / "first"
+    assert run_campaign(RAW.x, RAW.y, SPEC, SPLIT, source, tasks=("tune",), settings=settings,
+                        log=lambda *_: None).finished
+    other = make_moving_front(n_steps=N, n_sensors=9, seed=3)  # another dataset, fewer variables
+    copied = CampaignSettings(**{**settings.__dict__, "tuned_from": str(source)})
+    assert "copied from" in campaign_plan(("tune", "benchmark"), copied, n_exog=9)
+    lines = []
+    status = run_campaign(other.x, other.y, SPEC, SPLIT, tmp_path / "second", tasks=("tune", "benchmark"),
+                          settings=copied, log=lines.append)
+    assert status.finished and status.root == tmp_path / "second" / "tuned"
+    assert not (tmp_path / "second" / "tuning" / "tuning.db").exists()  # no trials
+    assert any("settings copied from" in line for line in lines)
+    mine = {s.label: s.params for s in load_selections(tmp_path / "second" / "tuning" / "selections.json")}
+    theirs = {s.label: s.params for s in load_selections(source / "tuning" / "selections.json")}
+    assert mine.keys() == theirs.keys() and mine["ridge"] == theirs["ridge"]
+    assert {k: v for k, v in mine["simvp"].items() if k != "enc.resolution"} == \
+        {k: v for k, v in theirs["simvp"].items() if k != "enc.resolution"}
+    assert "not tuned here" in campaign_report(tmp_path / "second")
+    rows = read_results(tmp_path / "second" / "tuned" / "benchmark" / "results.csv")
+    assert {r["model"] for r in rows} == {"ridge", "simvp", "simvp+shuffled"}
+    assert json.loads((source / "tuning" / "selections.json").read_text())  # the source is untouched
+    assert transfer_selections(load_selections(source / "tuning" / "selections.json"), (16, 16))[1].params.get(
+        "enc.resolution", "16x16") == "16x16"

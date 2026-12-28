@@ -53,6 +53,7 @@ from .tuning import (
     encoder_params,
     load_selections,
     rerun_top,
+    resolution_key,
     reuse,
     save_selections,
     open_storage,
@@ -90,6 +91,11 @@ class CampaignSettings:
         history_fractions, history_seeds: The history sweep.
         ablation_groups, ablation_names, ablation_backbones, ablation_seeds: The
             ablations (``ablation_names`` picks exact ones instead of groups).
+        tuned_from: Another campaign's folder (or its ``tuning/selections.json``)
+            whose tuned settings to reuse instead of tuning: no trials run. The
+            layout is still fitted to this dataset (no model, minutes), and the
+            image models take its grid size; every other setting, baselines
+            included, is copied. Tuning a model the source lacks still needs ``tune``.
     """
 
     seeds: Sequence[int] = range(5)
@@ -110,6 +116,7 @@ class CampaignSettings:
     ablation_names: Sequence[str] | None = None
     ablation_backbones: Sequence[str] = ("simvp",)
     ablation_seeds: Sequence[int] = range(3)
+    tuned_from: str | None = None
 
 
 @dataclass
@@ -192,7 +199,7 @@ def run_campaign(
         return hours
 
     tuning_dir = out / "tuning"
-    tuned = "tune" in tasks or (tuning_dir / "selections.json").exists()
+    tuned = "tune" in tasks or (tuning_dir / "selections.json").exists() or bool(s.tuned_from)
     root = out / ("tuned" if tuned else "default")
     status = CampaignStatus(root, state, 0.0)
 
@@ -406,6 +413,28 @@ def _run_workers(n: int, log, args: dict, grace_hours: float = 0.5, max_restarts
     return status
 
 
+def find_selections(source: str | Path) -> Path:
+    """``selections.json`` of a campaign folder, its ``tuning`` folder, or the file itself."""
+    source = Path(source)
+    for path in (source, source / "selections.json", source / "tuning" / "selections.json"):
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"no selections.json at {source} (give a campaign folder or the file)")
+
+
+def transfer_selections(selections, resolution) -> list:
+    """Copies of ``selections`` for another dataset: image models get ``resolution``, the rest is unchanged."""
+    from dataclasses import replace
+
+    out = []
+    for sel in selections:
+        params = dict(sel.params)
+        if "enc.resolution" in params:
+            params["enc.resolution"] = resolution_key(resolution)
+        out.append(replace(sel, params=params))
+    return out
+
+
 def _default_encoder(resolution: int = 32) -> EncoderConfig:
     from .config import RenderConfig
 
@@ -437,6 +466,15 @@ def _tune(x_exog, y, spec, split, folder: Path, s: CampaignSettings, check_leaka
             log(result.summary())
             base, resolutions = result.config, candidate_resolutions(result, k=2)
             layout_path.write_bytes(pickle.dumps((base, resolutions)))
+    if s.tuned_from:
+        with locked(selections_path):
+            if not selections_path.exists():
+                source = find_selections(s.tuned_from)
+                copied = transfer_selections(load_selections(source), resolutions[0])
+                save_selections(selections_path, copied)
+                (folder / "transferred_from.txt").write_text(str(source))
+                log(f"\n=== tuning: settings copied from {source} (no trials); image models use "
+                    f"{resolution_key(resolutions[0])}, this dataset's grid")
     trials = {name: n for name, n in s.trials.items() if n}
     order = [s.encoder_from] + [m for m in IMAGE_MODELS if m != s.encoder_from] + list(BASELINE_MODELS)
     order = [m for m in dict.fromkeys(order) if m in trials and (m in s.image_models or m not in IMAGE_MODELS)]
@@ -584,7 +622,9 @@ def campaign_report(out_dir: str | Path, horizons: Sequence[int] = (), part: str
     selections = out / "tuning" / "selections.json"
     if selections.exists():
         chosen = load_selections(selections)
-        sections.append("## Tuned settings\n" + "\n".join(f"- {s.label}: {s.params}" for s in chosen))
+        note = out / "tuning" / "transferred_from.txt"
+        origin = f" (copied from {note.read_text().strip()}, not tuned here)" if note.exists() else ""
+        sections.append(f"## Tuned settings{origin}\n" + "\n".join(f"- {s.label}: {s.params}" for s in chosen))
 
     bench = read_results(root / "benchmark" / "results.csv")
     if bench:
@@ -638,7 +678,9 @@ def campaign_plan(tasks: Sequence[str], settings: CampaignSettings | None = None
     if s.only:
         jobs = [j for j in jobs if j.label in set(s.only)]
     lines = []
-    if "tune" in tasks:
+    if s.tuned_from:
+        lines.append(f"tune       settings copied from {s.tuned_from}: layout fit only, no trials")
+    elif "tune" in tasks:
         trials = {m: n for m, n in s.trials.items() if n and (m in s.image_models or m not in IMAGE_MODELS)}
         lines.append(f"tune       {sum(trials.values())} search trials ({', '.join(f'{m} {n}' for m, n in trials.items())})"
                      f" + re-runs of the top {s.top_k} x {len(tuple(s.rerun_seeds))} seeds")
@@ -673,7 +715,9 @@ __all__ = [
     "CampaignStatus",
     "campaign_plan",
     "campaign_report",
+    "find_selections",
     "gpu_count",
     "run_campaign",
     "save_status",
+    "transfer_selections",
 ]
