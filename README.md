@@ -63,6 +63,7 @@ notebooks/kaggle_benchmark.ipynb      real data (wind, appliances, air quality):
 notebooks/kaggle_ablation.ipynb       ablations: layout, splat size, channels, static channels, exogenous on/off
 notebooks/kaggle_history.ipynb        history-length sweep, layout gap by history, figure
 notebooks/kaggle_run_all.ipynb        everything for one dataset; switch tasks on or off (start here)
+notebooks/kaggle_appliances.ipynb     UCI appliances: smaller plan with tuned settings copied from all_xy (CPU or GPU)
 notebooks/                  the two older benchmark notebooks (not yet ported; results invalid, see below)
 notebooks/legacy/           the original TensorFlow encoder template, kept for reference
 ```
