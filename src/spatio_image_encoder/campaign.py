@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pickle
 import time
 from collections.abc import Callable, Sequence
@@ -422,6 +423,45 @@ def find_selections(source: str | Path) -> Path:
     raise FileNotFoundError(f"no selections.json at {source} (give a campaign folder or the file)")
 
 
+def fetch_tuned_settings(name: str, notebook: str | None = None, input_dir: str | Path = "/kaggle/input",
+                         working_dir: str | Path = "/kaggle/working", log: Callable[[str], None] = print) -> Path:
+    """Path of ``<name>/tuning/selections.json`` for ``CampaignSettings(tuned_from=...)``, kept in ``working_dir``.
+
+    Looks under ``input_dir`` (the newest copy among the inputs) and, if none is
+    there, fetches it from ``notebook``, a Kaggle notebook version such as
+    ``"owner/run-all/versions/9"``, with ``kagglehub``. The file is copied to
+    ``working_dir/<name>/tuning/``, so the session's output holds it and later
+    sessions need neither the input nor the download.
+    """
+    import glob
+    import shutil
+
+    relative = f"{name}/tuning/selections.json"
+    keep = Path(working_dir) / relative
+    if keep.exists():
+        return keep
+    hits = sorted(glob.glob(f"{input_dir}/**/{relative}", recursive=True), key=os.path.getmtime)
+    if not hits and notebook:
+        try:
+            import kagglehub
+
+            got = kagglehub.notebook_output_download(notebook, path=relative)
+        except Exception as error:  # noqa: BLE001 - say what to check
+            raise FileNotFoundError(f"could not fetch {relative} from {notebook} ({error!r}); check that this version's "
+                                    f"Output holds {relative}, or add that version's output as an input") from error
+        got = str(got)
+        hits = [got] if os.path.isfile(got) else glob.glob(f"{got}/**/{relative}", recursive=True)
+        if not hits:
+            raise FileNotFoundError(f"{notebook} has no {relative} in its output: pick the version that tuned {name}")
+    if not hits:
+        raise FileNotFoundError(f"no {relative} under {input_dir}: set TUNED_FROM_NOTEBOOK to the notebook version "
+                                f"that tuned {name} (e.g. 'owner/run-all/versions/9'), or add its output as an input")
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(hits[-1], keep)
+    log(f"tuned settings from {hits[-1]}")
+    return keep
+
+
 def transfer_selections(selections, resolution) -> list:
     """Copies of ``selections`` for another dataset: image models get ``resolution``, the rest is unchanged."""
     from dataclasses import replace
@@ -716,6 +756,7 @@ __all__ = [
     "campaign_plan",
     "campaign_report",
     "find_selections",
+    "fetch_tuned_settings",
     "gpu_count",
     "run_campaign",
     "save_status",
