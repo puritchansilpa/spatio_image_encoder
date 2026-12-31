@@ -427,9 +427,12 @@ def fetch_tuned_settings(name: str, notebook: str | None = None, input_dir: str 
                          working_dir: str | Path = "/kaggle/working", log: Callable[[str], None] = print) -> Path:
     """Path of ``<name>/tuning/selections.json`` for ``CampaignSettings(tuned_from=...)``, kept in ``working_dir``.
 
-    Looks under ``input_dir`` (the newest copy among the inputs) and, if none is
-    there, fetches it from ``notebook``, a Kaggle notebook version such as
-    ``"owner/run-all/versions/9"``, with ``kagglehub``. The file is copied to
+    Looks under ``input_dir`` (the newest copy among the inputs), then in the
+    settings shipped with the package (``tuned/<name>.json``: ``all_xy``, tuned
+    on the Beijing PM2.5 data), then fetches it from ``notebook``, a Kaggle
+    notebook version such as ``"owner/run-all/versions/9"``, with ``kagglehub``
+    (interactive sessions only: Kaggle refuses to attach a notebook in a
+    Save & Run All session). The file is copied to
     ``working_dir/<name>/tuning/``, so the session's output holds it and later
     sessions need neither the input nor the download.
     """
@@ -441,6 +444,9 @@ def fetch_tuned_settings(name: str, notebook: str | None = None, input_dir: str 
     if keep.exists():
         return keep
     hits = sorted(glob.glob(f"{input_dir}/**/{relative}", recursive=True), key=os.path.getmtime)
+    packaged = Path(__file__).parent / "tuned" / f"{name}.json"
+    if not hits and packaged.exists():  # shipped with the package: no input and no download
+        hits = [str(packaged)]
     if not hits and notebook:
         try:
             import kagglehub

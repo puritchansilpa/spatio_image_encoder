@@ -133,13 +133,13 @@ def test_fetch_tuned_settings(tmp_path, monkeypatch):
 
     from spatio_image_encoder.campaign import fetch_tuned_settings
 
-    source = tmp_path / "v9" / "all_xy" / "tuning"
+    source = tmp_path / "v9" / "all_other" / "tuning"
     source.mkdir(parents=True)
     (source / "selections.json").write_text("[]")
     inputs, working = tmp_path / "input", tmp_path / "working"
     inputs.mkdir()
     with pytest.raises(FileNotFoundError, match="TUNED_FROM_NOTEBOOK"):
-        fetch_tuned_settings("all_xy", None, inputs, working, log=lambda *_: None)
+        fetch_tuned_settings("all_other", None, inputs, working, log=lambda *_: None)
     for returns in ("file", "folder"):
         calls = []
 
@@ -148,10 +148,10 @@ def test_fetch_tuned_settings(tmp_path, monkeypatch):
             return tmp_path / "v9" / (path if returns == "file" else "")
 
         monkeypatch.setitem(sys.modules, "kagglehub", types.SimpleNamespace(notebook_output_download=download))
-        keep = fetch_tuned_settings("all_xy", "me/run-all/versions/9", inputs, working, log=lambda *_: None)
-        assert keep == working / "all_xy" / "tuning" / "selections.json" and keep.read_text() == "[]"
+        keep = fetch_tuned_settings("all_other", "me/run-all/versions/9", inputs, working, log=lambda *_: None)
+        assert keep == working / "all_other" / "tuning" / "selections.json" and keep.read_text() == "[]"
         assert calls == ["me/run-all/versions/9"]
-        assert fetch_tuned_settings("all_xy", "me/run-all/versions/9", inputs, working) == keep and len(calls) == 1
+        assert fetch_tuned_settings("all_other", "me/run-all/versions/9", inputs, working) == keep and len(calls) == 1
         keep.unlink()
 
     def missing(handle, path=None):
@@ -159,7 +159,21 @@ def test_fetch_tuned_settings(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "kagglehub", types.SimpleNamespace(notebook_output_download=missing))
     with pytest.raises(FileNotFoundError, match="check that this version"):
-        fetch_tuned_settings("all_xy", "me/run-all/versions/8", inputs, working)
-    (inputs / "nb" / "all_xy" / "tuning").mkdir(parents=True)
-    (inputs / "nb" / "all_xy" / "tuning" / "selections.json").write_text("[1]")
-    assert fetch_tuned_settings("all_xy", "me/run-all/versions/8", inputs, working, log=lambda *_: None).read_text() == "[1]"
+        fetch_tuned_settings("all_other", "me/run-all/versions/8", inputs, working)
+    (inputs / "nb" / "all_other" / "tuning").mkdir(parents=True)
+    (inputs / "nb" / "all_other" / "tuning" / "selections.json").write_text("[1]")
+    assert fetch_tuned_settings("all_other", "me/run-all/versions/8", inputs, working, log=lambda *_: None).read_text() == "[1]"
+
+
+def test_packaged_beijing_settings(tmp_path):
+    from spatio_image_encoder.campaign import fetch_tuned_settings, transfer_selections
+    from spatio_image_encoder.tuning import build_model, load_selections
+
+    keep = fetch_tuned_settings("all_xy", None, tmp_path / "input", tmp_path / "working", log=lambda *_: None)
+    assert keep == tmp_path / "working" / "all_xy" / "tuning" / "selections.json"
+    chosen = load_selections(keep)
+    assert [s.label for s in chosen] == ["simvp", "simvp+shuffled", "convlstm", "convlstm+shuffled", "predformer",
+                                         "predformer+shuffled", "timexer", "itransformer", "patchtst", "mtgnn",
+                                         "lightgbm", "ridge", "itransformer_id"]
+    for sel in transfer_selections(chosen, (16, 16)):
+        build_model(sel.model, sel.params)
